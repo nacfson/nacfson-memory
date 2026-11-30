@@ -178,18 +178,23 @@ class Mem1Bridge:
             text = body if body else str(item.get("summary_stub") or "")
             if not text:
                 continue
-            results.append(
-                {
-                    "memory": text,
-                    "score": 1.0 / (rank + 1),
-                    "score_source": "rank",
-                    "id": str(item.get("memory_id") or ""),
-                }
-            )
+            entry: dict[str, Any] = {
+                "memory": text,
+                "id": str(item.get("memory_id") or ""),
+                "rank": rank,
+            }
+            # mem1 does not serialize RRF scores yet; when it does, emit them under
+            # their own name. Never present an RRF score as similarity: harness/judge
+            # code that thresholds on `score` would compare incompatible scales.
+            rrf = item.get("rrf_score")
+            if isinstance(rrf, (int, float)):
+                entry["rrf_score"] = float(rrf)
+            results.append(entry)
         served = len(results)
         if requested and served > requested:
             results = results[:requested]
             served = len(results)
+        served_bytes = sum(len(r["memory"].encode("utf-8")) for r in results)
         self._journal(
             {
                 "user_id": user_id,
@@ -197,6 +202,7 @@ class Mem1Bridge:
                 "query": query,
                 "requested": requested,
                 "served": served,
+                "served_bytes": served_bytes,
                 "overflow_stubs": len(stubs),
                 "degraded_retries": attempts - 1,
                 "ids": [r["id"] for r in results],

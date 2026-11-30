@@ -51,9 +51,10 @@ Env knobs: `SHIM_MAX_TOKENS` (default 2000), `SHIM_SEND_LIMIT=1` (forward `limit
    `^[a-z0-9][a-z0-9_-]{0,63}$`, written to `<run-dir>/workspace_map.json`.
    mem1 provisions the workspace on first write (`storage.EnsureWorkspace`), so no
    admin call is needed.
-5. **Scores are rank proxies.** mem1 does not serialize fused RRF scores yet, so
-   `score = 1/(rank+1)` with `"score_source": "rank"`. Order is what the harness slices
-   on; do not report this score as similarity.
+5. **No similarity score is fabricated.** mem1 does not serialize fused RRF scores yet,
+   so results carry `rank` only; when a recalled memory exposes `rrf_score` the shim
+   forwards it under that name. Never map RRF onto `score` — any consumer that
+   thresholds on `score` would compare incompatible scales across systems.
 
 ## Known limits (fix before publishing numbers)
 
