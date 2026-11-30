@@ -56,6 +56,22 @@ Env knobs: `SHIM_MAX_TOKENS` (default 2000), `SHIM_SEND_LIMIT=1` (forward `limit
    forwards it under that name. Never map RRF onto `score` — any consumer that
    thresholds on `score` would compare incompatible scales across systems.
 
+## Harness coupling (re-check on every version bump)
+
+- **Shim output order is the final order.** mem0's client re-sorts results by
+  `score` in two places — the OSS normaliser and the formatter in
+  `benchmarks/common/mem0_client.py` — and defaults a missing score to `0`. With all
+  scores absent, every hit is `0` and the retrieved order survives *only* because
+  Python's sort is stable (it is stable even with `reverse=True`). Any tie-break added
+  by the harness, or a vendored/updated copy, reorders zero-scored hits and silently
+  scrambles every parity number. Re-verify both sort sites when the pinned harness
+  changes, and treat the shim's list order as part of the contract.
+- **Record the harness commit in run metadata**: `git -C <memory-benchmarks> rev-parse
+  HEAD` (the contract above was read at `4b61c5d`). A parity table without the harness
+  sha is not reproducible.
+- Python byte-code (`__pycache__/`, `*.pyc`) is ignored: stale `.pyc` beside source is
+  how a test run reports green against last week's code.
+
 ## Known limits (fix before publishing numbers)
 
 - `candidatePoolTop` is 20 and `RecallRequest` has no `Limit`, so cutoffs 50 and 200

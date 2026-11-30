@@ -5,3 +5,7 @@ eval/datasets/*.json
 eval/datasets/*.parquet
 .env
 .env.*
+
+# python byte-code
+__pycache__/
+*.pyc
