@@ -1,0 +1,32 @@
+# Final Resolve Delta Summary — `mem1` MCP Delegation Design
+
+**Status:** resolved
+**Target:** [`docs/designs/mem1-mcp-delegation-design.md`](../designs/mem1-mcp-delegation-design.md)
+**Source Verdict:** [`docs/reviews/mcp-delegation-final-verdict.md`](./mcp-delegation-final-verdict.md)
+
+## Blocking Defects
+
+*   **FB1 (Cross-item starvation & `provisional_fallback` erosion in `InspectInboxTx`):** Restricted Query 2 strictly to `raw_inbox.status = 'curated'`, replaced the batch-wide `LIMIT` with per-ID `UNNEST($1::uuid[]) ... CROSS JOIN LATERAL (... cd.inbox_ids @> ARRAY[req.inbox_id] AND cd.action <> 'provisional_fallback' ... LIMIT $2)` (`$2 = 11`), dropped cross-layer `maxDecisionsPerID` parameter threading in favor of `storage.MaxInspectDecisionsPerID = 10`, and added an outage-skew isolation test in Phase 1.
+*   **FB2 (`Makefile` / `make loadtest` contradiction):** Removed all claims that `make loadtest` executes `TestInspectInboxGINLatencyCeiling`, documented it as a standalone opt-in `-run TestInspectInboxGINLatencyCeiling` gate, and kept `Makefile` unmodified.
+
+## Major Findings
+
+*   **M1 (`ClassifyDeadLetterError` bare `"constitution"` false positive):** Replaced bare `"constitution"` in Rule 2 with the exact static policy phrases `"cannot write constitution durability"` and `"cannot modify constitution memory"`, and added a unit test asserting a `topic_key` containing `"constitution"` classifies as `validation_failed`.
+*   **M2 (`create_workspace` return contract & `Out = any`):** Returned `storage.WorkspaceRef` (`{workspace_id, kind, inherit_general}`) directly from `memory_manage(action="create_workspace")` via `mcp.AddTool`'s existing `Out = any` handler signature, left `ManageOutput`, `case "purge"`, and `mutationToManageOutput` untouched, and documented `ManageInput` additions in Concrete Cross-Layer Types.
+*   **M3 (`ListWorkspaceRefs` missing `BEGIN READ ONLY` tx):** Specified in Phase 3 Item 9 that `pgBackend.ListWorkspaceRefs` opens `p.store.ServingPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})`, calls `storage.ListWorkspaceRefs(ctx, tx, limit)`, and commits (matching `pgBackend.GetConstitutionBundle`).
+*   **M4 (Duplicate `inbox_ids` output cardinality & omission rules):** Specified that `mcpserver` validates `1..20` pre-dedup, `service.InspectInbox` collapses duplicates to first-seen unique order (`[U1, U2, U1]` -> `[U1, U2]`), and `decisions`/`decisions_truncated` are omitted for `pending`, `provisional`, `dead_letter`, and `not_found`.
+*   **M5 (Missing 4-tool `tools/list` baseline integer):** Measured the current 4-tool `tools/list` baseline via `curation.CountTokens` (`798` `cl100k_base` tokens, `3,902` bytes) without modifying repo code, and recorded `const baselineToolsListTokens = 798` (`<= 958` ceiling) in Section 6, NFRs, and Phase 4 Item 13.
+*   **M6 (False "audit/prune via admin endpoints" claim):** Corrected Risks & Limits to state operators audit via `GET /v1/workspaces` while pruning unused workspaces requires direct PostgreSQL maintenance SQL (no `DELETE /v1/workspaces/{id}` exists), and qualified `< 200` workspaces as a target deployment assumption.
+*   **M7 (Faulty `FOR UPDATE` lock-blocking claim on `InsertInboxAndEnqueueTx`):** Removed the claim that dropping `EnsureWorkspace` eliminates `FOR UPDATE` lock blocking behind `LockWorkspaceTx`, stating accurately that it eliminates a redundant upsert per steady-state write while keeping lazy `'general'` seeding for post-`TRUNCATE` resilience.
+*   **M8 (Standalone `logMCPCall` scope creep & v1.1 drift):** Dropped `logMCPCall` and all `mcp_call` logging from topology, Section 5, Section 7, NFRs, and Phase 4 (deferring unified `mcp_call` telemetry to v1.1), keeping one nil-safe `logger.Warn("memory_write workspace_not_found", "workspace_id", in.WorkspaceID)` on `memory_write`.
+*   **M9 (`TestInspectInboxGINLatencyCeiling` PG17 mechanics & fallback altitude):** Specified seeding active `memory_manifest` rows plus a skewed `15`-decision item, running `ANALYZE raw_inbox, memory_manifest, curation_decisions`, verifying `Bitmap Index Scan on idx_curation_decisions_inbox_gin` on a pinned `*pgx.Conn` with `SET LOCAL plan_cache_mode = force_generic_plan` for the `LATERAL` query, setting `4` concurrent recall goroutines and `50` samples per batch size, and keeping crowding fallbacks high-level without speculative env defaults.
+*   **M10 (Altitude drops, domain definitions, and style calibrations):** Moved source line numbers, unexported helpers, Go/driver syntax, and inline SQL out of Overview and Technical Plan into Detailed Implementation Plan; defined `mem1` domain terms in Overview (`ServingPool`/`CurationPool`, workspaces/durability tiers, `manifest_revision`, `stubs`, curation batching/bisection, existing 6 `memory_manage` actions, `MEM1_MAX_INFLIGHT`); fixed `~60–75` token savings, `"commonly auto-approved"`, Phase 2 test filenames, canary terminology, repeated resource-deferral hedges, and the 4 long run-on sentences.
+
+## Nit Groups
+
+*   **N1 (`mapServiceErr` dead code):** Removed the redundant `ErrWorkspaceNotFound` branch from Phase 4 Item 11 and left `mapServiceErr` untouched.
+*   **N2 (`ManageInput` pointer/slice rejection & citation):** Specified rejecting `in.Body != nil`, `in.SummaryStub != nil`, `len(in.DependsOn) > 0`, and non-empty `category`/`reason`/`confirmation_token` on `create_workspace` with `-32602`, and moved line references to Phase 4.
+*   **N3 (Missing service signatures):** Added exported `(*MemoryService).ListWorkspaceRefs`, `(*MemoryService).InspectInbox`, and `mcpserver.Service` method lines to Concrete Cross-Layer Types & Signatures.
+*   **N4 (Structural polish):** Added blank lines around all fenced SQL blocks (`MD031`), added the 80-hyphen divider before `## Future Improvements`, hyperlinked `go-sdk v1.8.0`, and converted internal section references to GFM anchor links.
+*   **N5 (Diagram & prerequisite clarity):** Separated HTTP `/mcp` (`MEM1_AGENT_TOKEN`) vs. `mem1 mcp-stdio` (local process trust) in the topology diagram, aligned `occurred_at`/`ingested_at` and `reason`/`confirmation_token` across sections, and documented the PG17 + Migration `0001` prerequisite in the Verification Plan.
+*   **N6 (Prose & accuracy cleanups):** Relocated the already-compliant test list to Phase 2 (noting `api_integration_test.go` uses `POST /v1/workspaces`), renamed Non-Goals v1.1 bullet to distinguish merged vs. unmerged items, deduplicated repeated boilerplate, and tightened phrasing throughout.
