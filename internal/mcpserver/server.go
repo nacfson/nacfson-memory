@@ -102,6 +102,7 @@ type RecallInput struct {
 	WorkspaceID string `json:"workspace_id" jsonschema:"Target project workspace ID"`
 	Query       string `json:"query" jsonschema:"Search query or current task context"`
 	MaxTokens   int    `json:"max_tokens,omitempty" jsonschema:"Maximum response token budget (1..2000, default 2000)"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"candidate_limit: per-channel candidate pool size for vector and lexical retrieval (1..200, default 20 when absent or 0); does not govern returned memory count, which stays bounded by max_tokens"`
 }
 
 // ExpandInput defines arguments for the memory_expand MCP tool.
@@ -213,6 +214,7 @@ func NewServer(svc Service, logger *slog.Logger) *mcp.Server {
 			WorkspaceID: in.WorkspaceID,
 			Query:       in.Query,
 			MaxTokens:   in.MaxTokens,
+			Limit:       in.Limit,
 		})
 		if err != nil {
 			MarkDegraded(ctx)

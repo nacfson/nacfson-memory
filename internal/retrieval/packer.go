@@ -23,9 +23,12 @@ import (
 
 const (
 	// MaxAgentTokens caps all serialized agent recall/expand JSON responses per spec.
-	MaxAgentTokens   = 2000
-	defaultRRFK      = 60.0
-	candidatePoolTop = 20
+	MaxAgentTokens = 2000
+	// DefaultCandidateLimit is the default per-channel candidate pool size when RecallRequest.Limit <= 0.
+	DefaultCandidateLimit = 20
+	// MaxCandidateLimit caps the per-channel candidate pool size for RecallRequest.Limit.
+	MaxCandidateLimit = 200
+	defaultRRFK       = 60.0
 )
 
 // RecallRequest configures a read-only workspace recall query.
@@ -33,6 +36,7 @@ type RecallRequest struct {
 	WorkspaceID string `json:"workspace_id"`
 	Query       string `json:"query"`
 	MaxTokens   int    `json:"max_tokens,omitempty"`
+	Limit       int    `json:"limit,omitempty"` // candidate pool size, NOT result count
 }
 
 // MemoryDependencyView surfaces a 1-hop DEPENDS_ON edge plus read-time drift status.
@@ -111,6 +115,12 @@ type RankedHit struct {
 	Dependencies []MemoryDependencyView
 }
 
+type recallReadTx interface {
+	storage.DBTX
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+}
+
 // Packer performs pre-DB query embedding, 1-connection BEGIN READ ONLY recall,
 // RRF fusion, drift resolution, and deterministic <= 2,000-token packing.
 type Packer struct {
@@ -121,6 +131,7 @@ type Packer struct {
 	depGraph        *graph.DependencyGraph
 	embedTimeout    time.Duration
 	logger          *slog.Logger
+	beginReadOnly   func(ctx context.Context) (recallReadTx, error)
 }
 
 // NewPacker builds a Packer.
@@ -169,6 +180,28 @@ func ClampMaxTokens(maxTokens int) int {
 	return maxTokens
 }
 
+// ClampCandidateLimit enforces [1, 200] for per-channel candidate pool size,
+// defaulting <= 0 (including absent / JSON zero value) to DefaultCandidateLimit (20).
+func ClampCandidateLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultCandidateLimit
+	}
+	if limit > MaxCandidateLimit {
+		return MaxCandidateLimit
+	}
+	return limit
+}
+
+func (p *Packer) openReadOnlyTx(ctx context.Context) (recallReadTx, error) {
+	if p.beginReadOnly != nil {
+		return p.beginReadOnly(ctx)
+	}
+	if p.store == nil || p.store.ServingPool == nil {
+		return nil, errors.New("serving pool not initialized")
+	}
+	return p.store.ServingPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+}
+
 // RecallContext runs pre-DB embedding + single-connection BEGIN READ ONLY recall and packs
 // the response strictly within ClampMaxTokens(req.MaxTokens) serialized cl100k_base tokens.
 func (p *Packer) RecallContext(ctx context.Context, req RecallRequest) (RecallResponse, error) {
@@ -176,6 +209,7 @@ func (p *Packer) RecallContext(ctx context.Context, req RecallRequest) (RecallRe
 		return RecallResponse{}, err
 	}
 	budget := ClampMaxTokens(req.MaxTokens)
+	poolLimit := ClampCandidateLimit(req.Limit)
 
 	// Step 1: Pre-DB optional query embedding (0 DB connections held).
 	degraded := false
@@ -212,7 +246,7 @@ func (p *Packer) RecallContext(ctx context.Context, req RecallRequest) (RecallRe
 	}
 
 	// Step 2: Single-connection pipelined BEGIN READ ONLY recall on ServingPool.
-	tx, err := p.store.ServingPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := p.openReadOnlyTx(ctx)
 	if err != nil {
 		return RecallResponse{Degraded: true}, fmt.Errorf("begin read-only recall tx: %w", err)
 	}
@@ -245,7 +279,7 @@ func (p *Packer) RecallContext(ctx context.Context, req RecallRequest) (RecallRe
 	// Query 2: Active-only halfvec cosine vector search (when embedding succeeded).
 	var vecHits []storage.VectorHit
 	if len(queryVec) > 0 && spaceID != "" {
-		vecHits, err = storage.SearchVectorTopK(ctx, tx, ws.WorkspaceID, ws.InheritGeneral, spaceID, queryVec, candidatePoolTop)
+		vecHits, err = storage.SearchVectorTopK(ctx, tx, ws.WorkspaceID, ws.InheritGeneral, spaceID, queryVec, poolLimit)
 		if err != nil {
 			return RecallResponse{Degraded: true}, err
 		}
@@ -256,7 +290,7 @@ func (p *Packer) RecallContext(ctx context.Context, req RecallRequest) (RecallRe
 		WorkspaceID:    ws.WorkspaceID,
 		InheritGeneral: ws.InheritGeneral,
 		Query:          trimmedQuery,
-		Limit:          candidatePoolTop,
+		Limit:          poolLimit,
 	})
 	if err != nil {
 		return RecallResponse{Degraded: true}, err
