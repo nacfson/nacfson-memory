@@ -5,6 +5,8 @@ package retrieval_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -212,4 +214,140 @@ func TestRecallAndExpandIntegration(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput when inherit_general='none', got %v", err)
 	}
 	_ = strings.TrimSpace
+}
+
+func TestRecallCandidateLimitIntegration(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenTestDB(t)
+	emb := embedding.NewMockEmbedder("mock/embed:1536")
+	lx := search.NewLexicalSearch()
+	dg := graph.NewDependencyGraph()
+
+	if _, err := storage.CreateWorkspace(ctx, store.CurationPool, "bench", storage.InheritNone); err != nil {
+		t.Fatalf("create bench workspace: %v", err)
+	}
+
+	vecs, err := emb.EmbedBatch(ctx, []string{"benchparity"})
+	if err != nil {
+		t.Fatalf("embed query: %v", err)
+	}
+	queryVec := vecs[0]
+	orthoVec := make([]float32, len(queryVec))
+	for i := range orthoVec {
+		if i%2 == 0 {
+			orthoVec[i] = -queryVec[(i+1)%len(queryVec)]
+		} else {
+			orthoVec[i] = queryVec[(i-1)%len(queryVec)]
+		}
+	}
+	blendVec := func(qWeight, oWeight float32) []float32 {
+		out := make([]float32, len(queryVec))
+		for i := range out {
+			out[i] = qWeight*queryVec[i] + oWeight*orthoVec[i]
+		}
+		return out
+	}
+
+	tx, err := store.CurationPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const totalSeed = 210
+	for i := 0; i < totalSeed; i++ {
+		var body string
+		var vec []float32
+		switch {
+		case i == 0:
+			body = "benchparity benchparity benchparity"
+			vec = queryVec
+		case i < 20:
+			body = "benchparity benchparity"
+			vec = blendVec(0.95, 0.05)
+		default:
+			body = "benchparity"
+			vec = blendVec(0.60, 0.40)
+		}
+		if _, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+			WorkspaceID:      "bench",
+			Durability:       storage.DurabilityDurable,
+			TopicKey:         fmt.Sprintf("item-%03d", i),
+			CurationState:    storage.CurationCuratorVerified,
+			SummaryStub:      "s",
+			Body:             body,
+			TokenCount:       2,
+			Embedding:        vec,
+			EmbeddingSpaceID: emb.SpaceID(),
+		}); err != nil {
+			t.Fatalf("seed memory %d: %v", i, err)
+		}
+	}
+	if _, err := storage.BumpRevisionTx(ctx, tx, "bench", false); err != nil {
+		t.Fatalf("bump bench rev: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed tx: %v", err)
+	}
+
+	packer := retrieval.NewPacker(store, emb, curation.NewBreaker(3, time.Minute), lx, dg, 2*time.Second)
+
+	collectIDs := func(resp retrieval.RecallResponse) []uuid.UUID {
+		ids := make([]uuid.UUID, 0, len(resp.Memories)+len(resp.Stubs))
+		for _, m := range resp.Memories {
+			ids = append(ids, m.MemoryID)
+		}
+		for _, s := range resp.Stubs {
+			ids = append(ids, s.MemoryID)
+		}
+		return ids
+	}
+
+	resp0, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity"})
+	if err != nil {
+		t.Fatalf("recall limit=0: %v", err)
+	}
+	if got := len(resp0.Memories) + len(resp0.Stubs); got > 20 {
+		t.Fatalf("limit=0 expected <= 20 candidates, got %d", got)
+	}
+
+	resp1, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 1})
+	if err != nil {
+		t.Fatalf("recall limit=1: %v", err)
+	}
+	if got := len(resp1.Memories) + len(resp1.Stubs); got != 1 {
+		t.Fatalf("limit=1 expected 1 candidate, got %d", got)
+	}
+
+	resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 200})
+	if err != nil {
+		t.Fatalf("recall limit=200: %v", err)
+	}
+	if got := len(resp200.Memories) + len(resp200.Stubs); got <= 20 || resp200.SerializedTokens > retrieval.MaxAgentTokens {
+		t.Fatalf("limit=200 expected > 20 items within 2000 tokens, got items=%d toks=%d", got, resp200.SerializedTokens)
+	}
+
+	resp200Repeat, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 200})
+	if err != nil {
+		t.Fatalf("recall limit=200 repeat: %v", err)
+	}
+	if !reflect.DeepEqual(collectIDs(resp200), collectIDs(resp200Repeat)) {
+		t.Fatalf("limit=200 order not deterministic across repeated calls")
+	}
+
+	resp201, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 201})
+	if err != nil {
+		t.Fatalf("recall limit=201: %v", err)
+	}
+	if !reflect.DeepEqual(collectIDs(resp200), collectIDs(resp201)) {
+		t.Fatalf("limit=201 must clamp to identical output as limit=200")
+	}
+
+	respTight, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 200, MaxTokens: 400})
+	if err != nil {
+		t.Fatalf("recall limit=200 max_tokens=400: %v", err)
+	}
+	if respTight.SerializedTokens > 400 {
+		t.Fatalf("expected SerializedTokens <= 400, got %d", respTight.SerializedTokens)
+	}
 }
