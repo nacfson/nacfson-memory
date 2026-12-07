@@ -514,8 +514,8 @@ func TestRecallContextCandidateLimitWidensBothChannels(t *testing.T) {
 					t.Fatalf("limit=1 expected 1 total item, got %d", total)
 				}
 			case 0:
-				if total > 20 {
-					t.Fatalf("limit=0 expected <= 20 total items, got %d", total)
+				if total != 20 {
+					t.Fatalf("limit=0 expected exact 20 items, got %d", total)
 				}
 			case 200:
 				if total <= 20 {
