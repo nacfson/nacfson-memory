@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -471,6 +472,15 @@ func queryVectorScope(ctx context.Context, db DBTX, workspaceID string, durableO
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate vector hits: %w", err)
 	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].CosineDistance != hits[j].CosineDistance {
+			return hits[i].CosineDistance < hits[j].CosineDistance
+		}
+		if !hits[i].Memory.UpdatedAt.Equal(hits[j].Memory.UpdatedAt) {
+			return hits[i].Memory.UpdatedAt.After(hits[j].Memory.UpdatedAt)
+		}
+		return hits[i].Memory.MemoryID.String() > hits[j].Memory.MemoryID.String()
+	})
 	return hits, nil
 }
 
