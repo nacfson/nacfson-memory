@@ -223,11 +223,366 @@ func TestRecallCandidateLimitIntegration(t *testing.T) {
 	lx := search.NewLexicalSearch()
 	dg := graph.NewDependencyGraph()
 
-	if _, err := storage.CreateWorkspace(ctx, store.CurationPool, "bench", storage.InheritNone); err != nil {
-		t.Fatalf("create bench workspace: %v", err)
+	for _, wsID := range []string{"bench-vec", "bench-lex", "bench-clamp-vec", "bench-clamp-lex"} {
+		if _, err := storage.CreateWorkspace(ctx, store.CurationPool, wsID, storage.InheritNone); err != nil {
+			t.Fatalf("create %s workspace: %v", wsID, err)
+		}
 	}
 
-	vecs, err := emb.EmbedBatch(ctx, []string{"benchparity"})
+	makeBasis := func(query string) ([]float32, func(float32, float32) []float32) {
+		vecs, err := emb.EmbedBatch(ctx, []string{query})
+		if err != nil {
+			t.Fatalf("embed %q: %v", query, err)
+		}
+		qVec := vecs[0]
+		oVec := make([]float32, len(qVec))
+		for i := range oVec {
+			if i%2 == 0 {
+				oVec[i] = -qVec[(i+1)%len(qVec)]
+			} else {
+				oVec[i] = qVec[(i-1)%len(qVec)]
+			}
+		}
+		blend := func(qWeight, oWeight float32) []float32 {
+			out := make([]float32, len(qVec))
+			for i := range out {
+				out[i] = qWeight*qVec[i] + oWeight*oVec[i]
+			}
+			return out
+		}
+		return qVec, blend
+	}
+
+	collectIDs := func(resp retrieval.RecallResponse) []uuid.UUID {
+		ids := make([]uuid.UUID, 0, len(resp.Memories)+len(resp.Stubs))
+		for _, m := range resp.Memories {
+			ids = append(ids, m.MemoryID)
+		}
+		for _, s := range resp.Stubs {
+			ids = append(ids, s.MemoryID)
+		}
+		return ids
+	}
+
+	assertAllLimits := func(t *testing.T, limits []int, want int, channel string) {
+		t.Helper()
+		if len(limits) == 0 {
+			t.Fatalf("%s channel recorded 0 queries, want >= 1", channel)
+		}
+		for i, got := range limits {
+			if got != want {
+				t.Fatalf("%s query[%d] LIMIT = %d, want %d (all=%v)", channel, i, got, want, limits)
+			}
+		}
+	}
+
+	packer := retrieval.NewPacker(store, emb, curation.NewBreaker(3, time.Minute), lx, dg, 2*time.Second)
+	rec := retrieval.AttachQueryLimitRecorder(packer)
+
+	// 1. Vector channel widens independently + exact 0->20 default.
+	t.Run("vector_channel_widens_independently_and_exact_zero_default", func(t *testing.T) {
+		qVec, _ := makeBasis("vecchannelprobe")
+		tx, err := store.CurationPool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin bench-vec seed tx: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		for i := 0; i < 210; i++ {
+			if _, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+				WorkspaceID:      "bench-vec",
+				Durability:       storage.DurabilityDurable,
+				TopicKey:         fmt.Sprintf("v-%03d", i),
+				CurationState:    storage.CurationCuratorVerified,
+				SummaryStub:      "s",
+				Body:             "unrelated",
+				TokenCount:       1,
+				Embedding:        qVec,
+				EmbeddingSpaceID: emb.SpaceID(),
+			}); err != nil {
+				t.Fatalf("seed bench-vec %d: %v", i, err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit bench-vec seed tx: %v", err)
+		}
+
+		rec.Reset()
+		resp0, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-vec", Query: "vecchannelprobe"})
+		if err != nil {
+			t.Fatalf("recall limit=0: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 20, "vector")
+		assertAllLimits(t, rec.LexLimits, 20, "lexical")
+		if got := len(resp0.Memories) + len(resp0.Stubs); got != 20 {
+			t.Fatalf("limit=0 expected exact 20 items, got %d", got)
+		}
+
+		rec.Reset()
+		resp1, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-vec", Query: "vecchannelprobe", Limit: 1})
+		if err != nil {
+			t.Fatalf("recall limit=1: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 1, "vector")
+		assertAllLimits(t, rec.LexLimits, 1, "lexical")
+		if got := len(resp1.Memories) + len(resp1.Stubs); got != 1 {
+			t.Fatalf("limit=1 expected 1 item, got %d", got)
+		}
+
+		rec.Reset()
+		resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-vec", Query: "vecchannelprobe", Limit: 200})
+		if err != nil {
+			t.Fatalf("recall limit=200: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 200, "vector")
+		assertAllLimits(t, rec.LexLimits, 200, "lexical")
+		if got := len(resp200.Memories) + len(resp200.Stubs); got <= 20 || resp200.SerializedTokens > retrieval.MaxAgentTokens {
+			t.Fatalf("limit=200 expected > 20 items within 2000 tokens, got items=%d toks=%d", got, resp200.SerializedTokens)
+		}
+	})
+
+	// 2. Lexical channel widens independently + exact 0->20 default.
+	t.Run("lexical_channel_widens_independently_and_exact_zero_default", func(t *testing.T) {
+		tx, err := store.CurationPool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin bench-lex seed tx: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		for i := 0; i < 210; i++ {
+			if _, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+				WorkspaceID:   "bench-lex",
+				Durability:    storage.DurabilityDurable,
+				TopicKey:      fmt.Sprintf("l-%03d", i),
+				CurationState: storage.CurationCuratorVerified,
+				SummaryStub:   "s",
+				Body:          "lexchannelprobe",
+				TokenCount:    1,
+			}); err != nil {
+				t.Fatalf("seed bench-lex %d: %v", i, err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit bench-lex seed tx: %v", err)
+		}
+
+		rec.Reset()
+		resp0, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-lex", Query: "lexchannelprobe"})
+		if err != nil {
+			t.Fatalf("recall limit=0: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 20, "vector")
+		assertAllLimits(t, rec.LexLimits, 20, "lexical")
+		if got := len(resp0.Memories) + len(resp0.Stubs); got != 20 {
+			t.Fatalf("limit=0 expected exact 20 items, got %d", got)
+		}
+
+		rec.Reset()
+		resp1, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-lex", Query: "lexchannelprobe", Limit: 1})
+		if err != nil {
+			t.Fatalf("recall limit=1: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 1, "vector")
+		assertAllLimits(t, rec.LexLimits, 1, "lexical")
+		if got := len(resp1.Memories) + len(resp1.Stubs); got != 1 {
+			t.Fatalf("limit=1 expected 1 item, got %d", got)
+		}
+
+		rec.Reset()
+		resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-lex", Query: "lexchannelprobe", Limit: 200})
+		if err != nil {
+			t.Fatalf("recall limit=200: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 200, "vector")
+		assertAllLimits(t, rec.LexLimits, 200, "lexical")
+		if got := len(resp200.Memories) + len(resp200.Stubs); got <= 20 || resp200.SerializedTokens > retrieval.MaxAgentTokens {
+			t.Fatalf("limit=200 expected > 20 items within 2000 tokens, got items=%d toks=%d", got, resp200.SerializedTokens)
+		}
+	})
+
+	// 3. 201 clamps to 200 before packing on the vector leg (behavioral canary at rank 201).
+	t.Run("limit_201_clamps_to_200_before_packing_vector_leg", func(t *testing.T) {
+		_, blendVec := makeBasis("vclampprobe")
+		tx, err := store.CurationPool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin bench-clamp-vec seed tx: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		memA, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+			WorkspaceID:   "bench-clamp-vec",
+			Durability:    storage.DurabilityDurable,
+			TopicKey:      "canary-a",
+			CurationState: storage.CurationCuratorVerified,
+			SummaryStub:   "vclampprobe",
+			Body:          "vclampprobe vclampprobe vclampprobe",
+			TokenCount:    4,
+		})
+		if err != nil {
+			t.Fatalf("seed memA: %v", err)
+		}
+		memB, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+			WorkspaceID:      "bench-clamp-vec",
+			Durability:       storage.DurabilityDurable,
+			TopicKey:         "canary-b",
+			CurationState:    storage.CurationCuratorVerified,
+			SummaryStub:      "s",
+			Body:             "vclampprobe",
+			TokenCount:       2,
+			Embedding:        blendVec(0.50, 0.50),
+			EmbeddingSpaceID: emb.SpaceID(),
+		})
+		if err != nil {
+			t.Fatalf("seed memB: %v", err)
+		}
+		for i := 0; i < 200; i++ {
+			if _, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+				WorkspaceID:      "bench-clamp-vec",
+				Durability:       storage.DurabilityWorking,
+				TopicKey:         fmt.Sprintf("f-%03d", i),
+				CurationState:    storage.CurationCuratorVerified,
+				SummaryStub:      "s",
+				Body:             "unrelated",
+				TokenCount:       1,
+				Embedding:        blendVec(0.95, 0.05),
+				EmbeddingSpaceID: emb.SpaceID(),
+			}); err != nil {
+				t.Fatalf("seed filler %d: %v", i, err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit bench-clamp-vec seed tx: %v", err)
+		}
+
+		resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-clamp-vec", Query: "vclampprobe", Limit: 200})
+		if err != nil {
+			t.Fatalf("recall limit=200: %v", err)
+		}
+		resp200Repeat, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-clamp-vec", Query: "vclampprobe", Limit: 200})
+		if err != nil {
+			t.Fatalf("recall limit=200 repeat: %v", err)
+		}
+
+		rec.Reset()
+		resp201, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-clamp-vec", Query: "vclampprobe", Limit: 201})
+		if err != nil {
+			t.Fatalf("recall limit=201: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 200, "vector")
+		assertAllLimits(t, rec.LexLimits, 200, "lexical")
+
+		if len(resp201.Memories) < 2 || resp201.Memories[0].MemoryID != memA.MemoryID || resp201.Memories[1].MemoryID != memB.MemoryID {
+			t.Fatalf("expected [memA=%s, memB=%s] at top of limit=201 (201 unclamped flips rank 201), got %+v", memA.MemoryID, memB.MemoryID, resp201.Memories)
+		}
+		if !reflect.DeepEqual(collectIDs(resp201), collectIDs(resp200)) || !reflect.DeepEqual(collectIDs(resp200), collectIDs(resp200Repeat)) {
+			t.Fatalf("limit=201 and repeated limit=200 outputs differed")
+		}
+	})
+
+	// 4. 201 clamps to 200 before packing on the lexical leg (behavioral canary at rank 201).
+	t.Run("limit_201_clamps_to_200_before_packing_lexical_leg", func(t *testing.T) {
+		qVec, blendVec := makeBasis("lclampprobe")
+		tx, err := store.CurationPool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin bench-clamp-lex seed tx: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		memC, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+			WorkspaceID:      "bench-clamp-lex",
+			Durability:       storage.DurabilityDurable,
+			TopicKey:         "canary-c",
+			CurationState:    storage.CurationCuratorVerified,
+			SummaryStub:      "s",
+			Body:             "unrelated",
+			TokenCount:       1,
+			Embedding:        qVec,
+			EmbeddingSpaceID: emb.SpaceID(),
+		})
+		if err != nil {
+			t.Fatalf("seed memC: %v", err)
+		}
+		memD, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+			WorkspaceID:      "bench-clamp-lex",
+			Durability:       storage.DurabilityDurable,
+			TopicKey:         "canary-d",
+			CurationState:    storage.CurationCuratorVerified,
+			SummaryStub:      "s",
+			Body:             "lclampprobe",
+			TokenCount:       2,
+			Embedding:        blendVec(0.95, 0.05),
+			EmbeddingSpaceID: emb.SpaceID(),
+		})
+		if err != nil {
+			t.Fatalf("seed memD: %v", err)
+		}
+		for i := 0; i < 200; i++ {
+			if _, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+				WorkspaceID:   "bench-clamp-lex",
+				Durability:    storage.DurabilityWorking,
+				TopicKey:      fmt.Sprintf("f-%03d", i),
+				CurationState: storage.CurationCuratorVerified,
+				SummaryStub:   "lclampprobe",
+				Body:          "lclampprobe lclampprobe lclampprobe",
+				TokenCount:    4,
+			}); err != nil {
+				t.Fatalf("seed filler %d: %v", i, err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit bench-clamp-lex seed tx: %v", err)
+		}
+
+		resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-clamp-lex", Query: "lclampprobe", Limit: 200})
+		if err != nil {
+			t.Fatalf("recall limit=200: %v", err)
+		}
+
+		rec.Reset()
+		resp201, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench-clamp-lex", Query: "lclampprobe", Limit: 201})
+		if err != nil {
+			t.Fatalf("recall limit=201: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 200, "vector")
+		assertAllLimits(t, rec.LexLimits, 200, "lexical")
+
+		if len(resp201.Memories) < 2 || resp201.Memories[0].MemoryID != memC.MemoryID || resp201.Memories[1].MemoryID != memD.MemoryID {
+			t.Fatalf("expected [memC=%s, memD=%s] at top of limit=201 (201 unclamped flips rank 201), got %+v", memC.MemoryID, memD.MemoryID, resp201.Memories)
+		}
+		if !reflect.DeepEqual(collectIDs(resp201), collectIDs(resp200)) {
+			t.Fatalf("limit=201 and limit=200 outputs differed")
+		}
+	})
+
+	// 5. MaxTokens still caps serialized output even at Limit=200.
+	t.Run("max_tokens_still_caps_at_high_limit", func(t *testing.T) {
+		rec.Reset()
+		respTight, err := packer.RecallContext(ctx, retrieval.RecallRequest{
+			WorkspaceID: "bench-vec",
+			Query:       "vecchannelprobe",
+			Limit:       200,
+			MaxTokens:   400,
+		})
+		if err != nil {
+			t.Fatalf("recall limit=200 max_tokens=400: %v", err)
+		}
+		assertAllLimits(t, rec.VecLimits, 200, "vector")
+		if respTight.SerializedTokens > 400 {
+			t.Fatalf("expected SerializedTokens <= 400, got %d", respTight.SerializedTokens)
+		}
+	})
+}
+
+func TestRecallGeneralHitNotDemotedByPoolWideningIntegration(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenTestDB(t)
+	emb := embedding.NewMockEmbedder("mock/embed:1536")
+	lx := search.NewLexicalSearch()
+	dg := graph.NewDependencyGraph()
+
+	if _, err := storage.CreateWorkspace(ctx, store.CurationPool, "proj", storage.InheritConstitutionAndDurable); err != nil {
+		t.Fatalf("create proj workspace: %v", err)
+	}
+
+	vecs, err := emb.EmbedBatch(ctx, []string{"auroradeploy"})
 	if err != nil {
 		t.Fatalf("embed query: %v", err)
 	}
@@ -254,37 +609,66 @@ func TestRecallCandidateLimitIntegration(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	const totalSeed = 210
-	for i := 0; i < totalSeed; i++ {
-		var body string
-		var vec []float32
-		switch {
-		case i == 0:
-			body = "benchparity benchparity benchparity"
-			vec = queryVec
-		case i < 20:
-			body = "benchparity benchparity"
-			vec = blendVec(0.95, 0.05)
-		default:
-			body = "benchparity"
-			vec = blendVec(0.60, 0.40)
+	// Seed 150 active durable project memories whose total exceeds MaxAgentTokens (2000).
+	// Give proj-weak-000 a moderately stronger match than proj-weak-001..149 so it stays in the
+	// top-20 project candidates and reliably overrides the general entry sharing topic_key "proj-weak-000".
+	weakPad := strings.Repeat("context detail ", 12)
+	for i := 0; i < 150; i++ {
+		vec := blendVec(0.55, 0.45)
+		body := fmt.Sprintf("auroradeploy baseline project record %d %s", i, weakPad)
+		if i == 0 {
+			vec = blendVec(0.85, 0.15)
+			body = fmt.Sprintf("auroradeploy auroradeploy baseline project record 0 %s", weakPad)
 		}
 		if _, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
-			WorkspaceID:      "bench",
+			WorkspaceID:      "proj",
 			Durability:       storage.DurabilityDurable,
-			TopicKey:         fmt.Sprintf("item-%03d", i),
+			TopicKey:         fmt.Sprintf("proj-weak-%03d", i),
 			CurationState:    storage.CurationCuratorVerified,
-			SummaryStub:      "s",
+			SummaryStub:      fmt.Sprintf("proj record %03d", i),
 			Body:             body,
-			TokenCount:       2,
+			TokenCount:       35,
 			Embedding:        vec,
 			EmbeddingSpaceID: emb.SpaceID(),
 		}); err != nil {
-			t.Fatalf("seed memory %d: %v", i, err)
+			t.Fatalf("seed project memory %d: %v", i, err)
 		}
 	}
-	if _, err := storage.BumpRevisionTx(ctx, tx, "bench", false); err != nil {
-		t.Fatalf("bump bench rev: %v", err)
+
+	// Non-overridden general durable memory matching both channels near-perfectly.
+	genStrong, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+		WorkspaceID:      storage.WorkspaceGeneral,
+		Durability:       storage.DurabilityDurable,
+		TopicKey:         "auroradeploy",
+		CurationState:    storage.CurationCuratorVerified,
+		SummaryStub:      "auroradeploy personal preference",
+		Body:             "auroradeploy auroradeploy auroradeploy exact personal preference",
+		TokenCount:       10,
+		Embedding:        queryVec,
+		EmbeddingSpaceID: emb.SpaceID(),
+	})
+	if err != nil {
+		t.Fatalf("seed strong general memory: %v", err)
+	}
+
+	// Overridden general durable memory sharing topic_key with proj-weak-000.
+	genOverridden, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+		WorkspaceID:      storage.WorkspaceGeneral,
+		Durability:       storage.DurabilityDurable,
+		TopicKey:         "proj-weak-000",
+		CurationState:    storage.CurationCuratorVerified,
+		SummaryStub:      "auroradeploy overridden general preference",
+		Body:             "auroradeploy auroradeploy auroradeploy overridden personal preference",
+		TokenCount:       10,
+		Embedding:        queryVec,
+		EmbeddingSpaceID: emb.SpaceID(),
+	})
+	if err != nil {
+		t.Fatalf("seed overridden general memory: %v", err)
+	}
+
+	if _, err := storage.BumpRevisionTx(ctx, tx, "proj", false); err != nil {
+		t.Fatalf("bump proj rev: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit seed tx: %v", err)
@@ -302,52 +686,58 @@ func TestRecallCandidateLimitIntegration(t *testing.T) {
 		}
 		return ids
 	}
+	findID := func(ids []uuid.UUID, target uuid.UUID) int {
+		for i, id := range ids {
+			if id == target {
+				return i
+			}
+		}
+		return -1
+	}
 
-	resp0, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity"})
+	resp20, err := packer.RecallContext(ctx, retrieval.RecallRequest{
+		WorkspaceID: "proj",
+		Query:       "auroradeploy",
+		MaxTokens:   retrieval.MaxAgentTokens,
+		Limit:       20,
+	})
 	if err != nil {
-		t.Fatalf("recall limit=0: %v", err)
+		t.Fatalf("recall limit=20: %v", err)
 	}
-	if got := len(resp0.Memories) + len(resp0.Stubs); got > 20 {
-		t.Fatalf("limit=0 expected <= 20 candidates, got %d", got)
-	}
-
-	resp1, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 1})
-	if err != nil {
-		t.Fatalf("recall limit=1: %v", err)
-	}
-	if got := len(resp1.Memories) + len(resp1.Stubs); got != 1 {
-		t.Fatalf("limit=1 expected 1 candidate, got %d", got)
-	}
-
-	resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 200})
+	resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{
+		WorkspaceID: "proj",
+		Query:       "auroradeploy",
+		MaxTokens:   retrieval.MaxAgentTokens,
+		Limit:       200,
+	})
 	if err != nil {
 		t.Fatalf("recall limit=200: %v", err)
 	}
-	if got := len(resp200.Memories) + len(resp200.Stubs); got <= 20 || resp200.SerializedTokens > retrieval.MaxAgentTokens {
-		t.Fatalf("limit=200 expected > 20 items within 2000 tokens, got items=%d toks=%d", got, resp200.SerializedTokens)
+
+	if got200Total := len(resp200.Memories) + len(resp200.Stubs); got200Total >= 151 {
+		t.Fatalf("expected token budget eviction below 151 items, got %d", got200Total)
 	}
 
-	resp200Repeat, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 200})
-	if err != nil {
-		t.Fatalf("recall limit=200 repeat: %v", err)
-	}
-	if !reflect.DeepEqual(collectIDs(resp200), collectIDs(resp200Repeat)) {
-		t.Fatalf("limit=200 order not deterministic across repeated calls")
+	ids20 := collectIDs(resp20)
+	ids200 := collectIDs(resp200)
+	if findID(ids20, genOverridden.MemoryID) != -1 || findID(ids200, genOverridden.MemoryID) != -1 {
+		t.Fatalf("overridden general memory %s leaked into recall output", genOverridden.MemoryID)
 	}
 
-	resp201, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 201})
-	if err != nil {
-		t.Fatalf("recall limit=201: %v", err)
+	inMemories200 := false
+	for _, m := range resp200.Memories {
+		if m.MemoryID == genStrong.MemoryID {
+			inMemories200 = true
+			break
+		}
 	}
-	if !reflect.DeepEqual(collectIDs(resp200), collectIDs(resp201)) {
-		t.Fatalf("limit=201 must clamp to identical output as limit=200")
+	if !inMemories200 {
+		t.Fatalf("strong general hit %s evicted from resp200.Memories (memories=%d stubs=%d)", genStrong.MemoryID, len(resp200.Memories), len(resp200.Stubs))
 	}
 
-	respTight, err := packer.RecallContext(ctx, retrieval.RecallRequest{WorkspaceID: "bench", Query: "benchparity", Limit: 200, MaxTokens: 400})
-	if err != nil {
-		t.Fatalf("recall limit=200 max_tokens=400: %v", err)
-	}
-	if respTight.SerializedTokens > 400 {
-		t.Fatalf("expected SerializedTokens <= 400, got %d", respTight.SerializedTokens)
+	pos20 := findID(ids20, genStrong.MemoryID)
+	pos200 := findID(ids200, genStrong.MemoryID)
+	if pos20 < 0 || pos200 < 0 || pos200 > pos20 {
+		t.Fatalf("general hit ranked worse at limit=200 than limit=20: pos20=%d pos200=%d", pos20, pos200)
 	}
 }

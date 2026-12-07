@@ -410,6 +410,7 @@ func SearchVectorTopK(ctx context.Context, db DBTX, workspaceID, inheritGeneral,
 		}
 		merged = append(merged, h)
 	}
+	sortVectorHits(merged)
 	return merged, nil
 }
 
@@ -431,7 +432,7 @@ func queryVectorScope(ctx context.Context, db DBTX, workspaceID string, durableO
 		  AND %s
 		  AND m.embedding IS NOT NULL
 		  AND m.embedding_space_id = $3
-		ORDER BY m.embedding <=> $2 ASC
+		ORDER BY m.embedding <=> $2 ASC, m.updated_at DESC, m.memory_id DESC
 		LIMIT $4
 	`, durFilter)
 
@@ -472,6 +473,11 @@ func queryVectorScope(ctx context.Context, db DBTX, workspaceID string, durableO
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate vector hits: %w", err)
 	}
+	sortVectorHits(hits)
+	return hits, nil
+}
+
+func sortVectorHits(hits []VectorHit) {
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].CosineDistance != hits[j].CosineDistance {
 			return hits[i].CosineDistance < hits[j].CosineDistance
@@ -481,7 +487,6 @@ func queryVectorScope(ctx context.Context, db DBTX, workspaceID string, durableO
 		}
 		return hits[i].Memory.MemoryID.String() > hits[j].Memory.MemoryID.String()
 	})
-	return hits, nil
 }
 
 // CreateMemoryTx inserts a new active memory_manifest entry plus v1 revision and citations.

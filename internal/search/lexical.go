@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/nacfson/nacfson-memory/internal/storage"
@@ -34,6 +35,11 @@ type LexicalHit struct {
 	TrgmSim float64        `json:"trgm_sim"`
 }
 
+type rankedLexicalHit struct {
+	hit            LexicalHit
+	fromORFallback bool
+}
+
 // Search executes GIN-indexed tsvector + pg_trgm search across allowed non-constitution
 // memories, falling back to an OR-joined lexeme query inside db when < 5 hits match
 // websearch_to_tsquery, and applying project-over-'general' topic_key overrides.
@@ -43,36 +49,60 @@ func (s *LexicalSearch) Search(ctx context.Context, db storage.DBTX, params Sear
 		limit = 20
 	}
 
-	projectHits, err := s.searchScope(ctx, db, params.WorkspaceID, false, params.Query, limit)
+	projectHits, err := s.searchScopeRanked(ctx, db, params.WorkspaceID, false, params.Query, limit)
 	if err != nil {
 		return nil, err
 	}
 
 	if params.WorkspaceID == storage.WorkspaceGeneral || params.InheritGeneral != storage.InheritConstitutionAndDurable {
-		return projectHits, nil
+		return unwrapRankedLexicalHits(projectHits), nil
 	}
 
-	generalHits, err := s.searchScope(ctx, db, storage.WorkspaceGeneral, true, params.Query, limit)
+	generalHits, err := s.searchScopeRanked(ctx, db, storage.WorkspaceGeneral, true, params.Query, limit)
 	if err != nil {
 		return nil, err
 	}
 
 	seenTopics := make(map[string]struct{}, len(projectHits))
-	merged := make([]LexicalHit, 0, len(projectHits)+len(generalHits))
+	merged := make([]rankedLexicalHit, 0, len(projectHits)+len(generalHits))
 	for _, h := range projectHits {
-		seenTopics[h.Memory.TopicKey] = struct{}{}
+		seenTopics[h.hit.Memory.TopicKey] = struct{}{}
 		merged = append(merged, h)
 	}
 	for _, h := range generalHits {
-		if _, overridden := seenTopics[h.Memory.TopicKey]; overridden {
+		if _, overridden := seenTopics[h.hit.Memory.TopicKey]; overridden {
 			continue
 		}
 		merged = append(merged, h)
 	}
-	return merged, nil
+
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].fromORFallback != merged[j].fromORFallback {
+			return !merged[i].fromORFallback
+		}
+		if merged[i].hit.Score != merged[j].hit.Score {
+			return merged[i].hit.Score > merged[j].hit.Score
+		}
+		if !merged[i].hit.Memory.UpdatedAt.Equal(merged[j].hit.Memory.UpdatedAt) {
+			return merged[i].hit.Memory.UpdatedAt.After(merged[j].hit.Memory.UpdatedAt)
+		}
+		return merged[i].hit.Memory.MemoryID.String() > merged[j].hit.Memory.MemoryID.String()
+	})
+	return unwrapRankedLexicalHits(merged), nil
 }
 
-func (s *LexicalSearch) searchScope(ctx context.Context, db storage.DBTX, workspaceID string, durableOnly bool, rawQuery string, limit int) ([]LexicalHit, error) {
+func unwrapRankedLexicalHits(ranked []rankedLexicalHit) []LexicalHit {
+	if len(ranked) == 0 {
+		return nil
+	}
+	out := make([]LexicalHit, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.hit
+	}
+	return out
+}
+
+func (s *LexicalSearch) searchScopeRanked(ctx context.Context, db storage.DBTX, workspaceID string, durableOnly bool, rawQuery string, limit int) ([]rankedLexicalHit, error) {
 	durFilter := "m.durability <> 'constitution'"
 	if durableOnly {
 		durFilter = "m.durability = 'durable'"
@@ -80,7 +110,15 @@ func (s *LexicalSearch) searchScope(ctx context.Context, db storage.DBTX, worksp
 
 	trimmed := strings.TrimSpace(rawQuery)
 	if trimmed == "" {
-		return queryRecentScope(ctx, db, workspaceID, durFilter, limit)
+		recent, err := queryRecentScope(ctx, db, workspaceID, durFilter, limit)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]rankedLexicalHit, len(recent))
+		for i, h := range recent {
+			out[i] = rankedLexicalHit{hit: h, fromORFallback: false}
+		}
+		return out, nil
 	}
 
 	// Pass 1: high-precision websearch_to_tsquery + topic_key trigram match.
@@ -89,7 +127,11 @@ func (s *LexicalSearch) searchScope(ctx context.Context, db storage.DBTX, worksp
 		return nil, err
 	}
 	if len(andHits) >= minHitsBeforeORFallback {
-		return andHits, nil
+		out := make([]rankedLexicalHit, len(andHits))
+		for i, h := range andHits {
+			out[i] = rankedLexicalHit{hit: h, fromORFallback: false}
+		}
+		return out, nil
 	}
 
 	// Pass 2: broad OR-joined lexeme fallback within the same DBTX when < 5 hits matched.
@@ -99,10 +141,10 @@ func (s *LexicalSearch) searchScope(ctx context.Context, db storage.DBTX, worksp
 	}
 
 	seenIDs := make(map[string]struct{}, len(andHits))
-	combined := make([]LexicalHit, 0, limit)
+	combined := make([]rankedLexicalHit, 0, limit)
 	for _, h := range andHits {
 		seenIDs[h.Memory.MemoryID.String()] = struct{}{}
-		combined = append(combined, h)
+		combined = append(combined, rankedLexicalHit{hit: h, fromORFallback: false})
 	}
 	for _, h := range orHits {
 		if len(combined) >= limit {
@@ -113,7 +155,7 @@ func (s *LexicalSearch) searchScope(ctx context.Context, db storage.DBTX, worksp
 			continue
 		}
 		seenIDs[idKey] = struct{}{}
-		combined = append(combined, h)
+		combined = append(combined, rankedLexicalHit{hit: h, fromORFallback: true})
 	}
 	return combined, nil
 }
