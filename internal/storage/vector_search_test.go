@@ -143,6 +143,11 @@ func TestSearchVectorTopKLimitPropagation(t *testing.T) {
 				if !ok || gotLimit != tc.wantLimit {
 					t.Fatalf("query[%d] LIMIT arg ($4) = %v, want %d", qi, q.args[3], tc.wantLimit)
 				}
+				normSQL := strings.Join(strings.Fields(q.sql), " ")
+				const wantOrderBy = "ORDER BY m.embedding <=> $2 ASC, m.updated_at DESC, m.memory_id DESC"
+				if !strings.Contains(normSQL, wantOrderBy) {
+					t.Fatalf("query[%d] SQL missing deterministic tiebreak %q: %s", qi, wantOrderBy, normSQL)
+				}
 			}
 			if tc.wantQueries == 2 {
 				if db.queries[0].args[0] != tc.workspaceID || db.queries[1].args[0] != WorkspaceGeneral {
