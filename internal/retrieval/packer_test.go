@@ -731,3 +731,162 @@ func TestFuseCandidatesAndRecallOrderStabilityAtEqualScores(t *testing.T) {
 		}
 	}
 }
+
+func TestRecallGeneralHitNotDemotedByPoolWidening(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	baseTime := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	weakBody := strings.Repeat("weak project candidate background note ", 5)
+
+	projVec := make([]storage.VectorHit, 0, 150)
+	projLex := make([]search.LexicalHit, 0, 150)
+	for i := 0; i < 150; i++ {
+		id := uuid.MustParse(fmt.Sprintf("00000000-0000-7000-8000-%012d", i+1))
+		m := storage.Memory{
+			MemoryID:         id,
+			WorkspaceID:      "proj",
+			Durability:       storage.DurabilityDurable,
+			TopicKey:         fmt.Sprintf("proj-weak-%03d", i),
+			Status:           storage.StatusActive,
+			CurationState:    storage.CurationCuratorVerified,
+			CurrentVersion:   1,
+			SummaryStub:      fmt.Sprintf("weak stub %03d", i),
+			Body:             weakBody,
+			EmbeddingSpaceID: "mock:1536",
+			CreatedAt:        baseTime.Add(-time.Duration(i) * time.Second),
+			UpdatedAt:        baseTime.Add(-time.Duration(i) * time.Second),
+		}
+		projVec = append(projVec, storage.VectorHit{
+			Memory:         m,
+			CosineDistance: 0.40 + 0.002*float64(i),
+		})
+		projLex = append(projLex, search.LexicalHit{
+			Memory: m,
+			Score:  0.30 - 0.001*float64(i),
+		})
+	}
+
+	idGenStrong := uuid.MustParse("00000000-0000-7000-8000-000000000901")
+	idGenOverridden := uuid.MustParse("00000000-0000-7000-8000-000000000902")
+	genStrongMem := storage.Memory{
+		MemoryID:         idGenStrong,
+		WorkspaceID:      storage.WorkspaceGeneral,
+		Durability:       storage.DurabilityDurable,
+		TopicKey:         "general-strong",
+		Status:           storage.StatusActive,
+		CurationState:    storage.CurationCuratorVerified,
+		CurrentVersion:   1,
+		SummaryStub:      "strong general durable",
+		Body:             "strong non-overridden general durable memory",
+		EmbeddingSpaceID: "mock:1536",
+		CreatedAt:        baseTime,
+		UpdatedAt:        baseTime,
+	}
+	genOverriddenMem := storage.Memory{
+		MemoryID:         idGenOverridden,
+		WorkspaceID:      storage.WorkspaceGeneral,
+		Durability:       storage.DurabilityDurable,
+		TopicKey:         "proj-weak-000",
+		Status:           storage.StatusActive,
+		CurationState:    storage.CurationCuratorVerified,
+		CurrentVersion:   1,
+		SummaryStub:      "overridden general",
+		Body:             "should be overridden by project topic_key",
+		EmbeddingSpaceID: "mock:1536",
+		CreatedAt:        baseTime,
+		UpdatedAt:        baseTime,
+	}
+
+	genVec := []storage.VectorHit{
+		{Memory: genOverriddenMem, CosineDistance: 0.01},
+		{Memory: genStrongMem, CosineDistance: 0.02},
+	}
+	genLex := []search.LexicalHit{
+		{Memory: genOverriddenMem, Score: 0.99},
+		{Memory: genStrongMem, Score: 0.95},
+	}
+
+	findIDIndex := func(ids []uuid.UUID, target uuid.UUID) int {
+		for i, id := range ids {
+			if id == target {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// 1. Direct FuseCandidates check with concatenated project + general hits.
+	fused20 := FuseCandidates("proj", append(append([]storage.VectorHit(nil), projVec[:20]...), genVec...), append(append([]search.LexicalHit(nil), projLex[:20]...), genLex...))
+	fused150 := FuseCandidates("proj", append(append([]storage.VectorHit(nil), projVec...), genVec...), append(append([]search.LexicalHit(nil), projLex...), genLex...))
+
+	rankInFused := func(hits []RankedHit, target uuid.UUID) int {
+		for i, h := range hits {
+			if h.Memory.MemoryID == target {
+				return i
+			}
+		}
+		return -1
+	}
+	if rankInFused(fused20, idGenOverridden) != -1 || rankInFused(fused150, idGenOverridden) != -1 {
+		t.Fatalf("overridden general hit %s must be excluded", idGenOverridden)
+	}
+	rank20 := rankInFused(fused20, idGenStrong)
+	rank150 := rankInFused(fused150, idGenStrong)
+	if rank20 < 0 || rank150 < 0 || rank150 > rank20 {
+		t.Fatalf("general hit rank degraded under pool widening: rank20=%d rank150=%d", rank20, rank150)
+	}
+
+	// 2. Full Packer.RecallContext check across limit=20 and limit=200.
+	runRecall := func(limit int) RecallResponse {
+		t.Helper()
+		tx := &fakeRecallTx{
+			workspaces: map[string]storage.Workspace{
+				"proj":                   {WorkspaceID: "proj", Kind: storage.KindProject, InheritGeneral: storage.InheritConstitutionAndDurable, ManifestRevision: 1},
+				storage.WorkspaceGeneral: {WorkspaceID: storage.WorkspaceGeneral, Kind: storage.KindGeneral, InheritGeneral: storage.InheritNone, ManifestRevision: 1},
+			},
+			vecByWS: map[string][]storage.VectorHit{"proj": projVec, storage.WorkspaceGeneral: genVec},
+			lexByWS: map[string][]search.LexicalHit{"proj": projLex, storage.WorkspaceGeneral: genLex},
+		}
+		p := NewPacker(nil, embedding.NewMockEmbedder("mock:1536"), curation.NewBreaker(3, time.Minute), nil, nil, time.Second)
+		p.beginReadOnly = func(context.Context) (recallReadTx, error) {
+			return tx, nil
+		}
+		resp, err := p.RecallContext(ctx, RecallRequest{
+			WorkspaceID: "proj",
+			Query:       "general durable relevance test",
+			MaxTokens:   MaxAgentTokens,
+			Limit:       limit,
+		})
+		if err != nil {
+			t.Fatalf("RecallContext(limit=%d) failed: %v", limit, err)
+		}
+		return resp
+	}
+
+	resp20 := runRecall(20)
+	resp200 := runRecall(200)
+
+	ids20 := responseIDs(resp20)
+	ids200 := responseIDs(resp200)
+	if findIDIndex(ids20, idGenOverridden) != -1 || findIDIndex(ids200, idGenOverridden) != -1 {
+		t.Fatalf("overridden general hit %s leaked into RecallContext response", idGenOverridden)
+	}
+
+	inMemories200 := false
+	for _, m := range resp200.Memories {
+		if m.MemoryID == idGenStrong {
+			inMemories200 = true
+			break
+		}
+	}
+	if !inMemories200 {
+		t.Fatalf("strong general hit %s evicted from resp200.Memories (memories=%d stubs=%d)", idGenStrong, len(resp200.Memories), len(resp200.Stubs))
+	}
+
+	pos20 := findIDIndex(ids20, idGenStrong)
+	pos200 := findIDIndex(ids200, idGenStrong)
+	if pos20 < 0 || pos200 < 0 || pos200 > pos20 {
+		t.Fatalf("general hit ranked worse at limit=200 than limit=20: pos20=%d pos200=%d", pos20, pos200)
+	}
+}

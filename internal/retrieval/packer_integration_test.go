@@ -351,3 +351,174 @@ func TestRecallCandidateLimitIntegration(t *testing.T) {
 		t.Fatalf("expected SerializedTokens <= 400, got %d", respTight.SerializedTokens)
 	}
 }
+
+func TestRecallGeneralHitNotDemotedByPoolWideningIntegration(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenTestDB(t)
+	emb := embedding.NewMockEmbedder("mock/embed:1536")
+	lx := search.NewLexicalSearch()
+	dg := graph.NewDependencyGraph()
+
+	if _, err := storage.CreateWorkspace(ctx, store.CurationPool, "proj", storage.InheritConstitutionAndDurable); err != nil {
+		t.Fatalf("create proj workspace: %v", err)
+	}
+
+	vecs, err := emb.EmbedBatch(ctx, []string{"auroradeploy"})
+	if err != nil {
+		t.Fatalf("embed query: %v", err)
+	}
+	queryVec := vecs[0]
+	orthoVec := make([]float32, len(queryVec))
+	for i := range orthoVec {
+		if i%2 == 0 {
+			orthoVec[i] = -queryVec[(i+1)%len(queryVec)]
+		} else {
+			orthoVec[i] = queryVec[(i-1)%len(queryVec)]
+		}
+	}
+	blendVec := func(qWeight, oWeight float32) []float32 {
+		out := make([]float32, len(queryVec))
+		for i := range out {
+			out[i] = qWeight*queryVec[i] + oWeight*orthoVec[i]
+		}
+		return out
+	}
+
+	tx, err := store.CurationPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Seed 150 active durable project memories whose total exceeds MaxAgentTokens (2000).
+	// Give proj-weak-000 a moderately stronger match than proj-weak-001..149 so it stays in the
+	// top-20 project candidates and reliably overrides the general entry sharing topic_key "proj-weak-000".
+	weakPad := strings.Repeat("context detail ", 12)
+	for i := 0; i < 150; i++ {
+		vec := blendVec(0.55, 0.45)
+		body := fmt.Sprintf("auroradeploy baseline project record %d %s", i, weakPad)
+		if i == 0 {
+			vec = blendVec(0.85, 0.15)
+			body = fmt.Sprintf("auroradeploy auroradeploy baseline project record 0 %s", weakPad)
+		}
+		if _, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+			WorkspaceID:      "proj",
+			Durability:       storage.DurabilityDurable,
+			TopicKey:         fmt.Sprintf("proj-weak-%03d", i),
+			CurationState:    storage.CurationCuratorVerified,
+			SummaryStub:      fmt.Sprintf("proj record %03d", i),
+			Body:             body,
+			TokenCount:       35,
+			Embedding:        vec,
+			EmbeddingSpaceID: emb.SpaceID(),
+		}); err != nil {
+			t.Fatalf("seed project memory %d: %v", i, err)
+		}
+	}
+
+	// Non-overridden general durable memory matching both channels near-perfectly.
+	genStrong, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+		WorkspaceID:      storage.WorkspaceGeneral,
+		Durability:       storage.DurabilityDurable,
+		TopicKey:         "auroradeploy",
+		CurationState:    storage.CurationCuratorVerified,
+		SummaryStub:      "auroradeploy personal preference",
+		Body:             "auroradeploy auroradeploy auroradeploy exact personal preference",
+		TokenCount:       10,
+		Embedding:        queryVec,
+		EmbeddingSpaceID: emb.SpaceID(),
+	})
+	if err != nil {
+		t.Fatalf("seed strong general memory: %v", err)
+	}
+
+	// Overridden general durable memory sharing topic_key with proj-weak-000.
+	genOverridden, err := storage.CreateMemoryTx(ctx, tx, storage.CreateMemoryParams{
+		WorkspaceID:      storage.WorkspaceGeneral,
+		Durability:       storage.DurabilityDurable,
+		TopicKey:         "proj-weak-000",
+		CurationState:    storage.CurationCuratorVerified,
+		SummaryStub:      "auroradeploy overridden general preference",
+		Body:             "auroradeploy auroradeploy auroradeploy overridden personal preference",
+		TokenCount:       10,
+		Embedding:        queryVec,
+		EmbeddingSpaceID: emb.SpaceID(),
+	})
+	if err != nil {
+		t.Fatalf("seed overridden general memory: %v", err)
+	}
+
+	if _, err := storage.BumpRevisionTx(ctx, tx, "proj", false); err != nil {
+		t.Fatalf("bump proj rev: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed tx: %v", err)
+	}
+
+	packer := retrieval.NewPacker(store, emb, curation.NewBreaker(3, time.Minute), lx, dg, 2*time.Second)
+
+	collectIDs := func(resp retrieval.RecallResponse) []uuid.UUID {
+		ids := make([]uuid.UUID, 0, len(resp.Memories)+len(resp.Stubs))
+		for _, m := range resp.Memories {
+			ids = append(ids, m.MemoryID)
+		}
+		for _, s := range resp.Stubs {
+			ids = append(ids, s.MemoryID)
+		}
+		return ids
+	}
+	findID := func(ids []uuid.UUID, target uuid.UUID) int {
+		for i, id := range ids {
+			if id == target {
+				return i
+			}
+		}
+		return -1
+	}
+
+	resp20, err := packer.RecallContext(ctx, retrieval.RecallRequest{
+		WorkspaceID: "proj",
+		Query:       "auroradeploy",
+		MaxTokens:   retrieval.MaxAgentTokens,
+		Limit:       20,
+	})
+	if err != nil {
+		t.Fatalf("recall limit=20: %v", err)
+	}
+	resp200, err := packer.RecallContext(ctx, retrieval.RecallRequest{
+		WorkspaceID: "proj",
+		Query:       "auroradeploy",
+		MaxTokens:   retrieval.MaxAgentTokens,
+		Limit:       200,
+	})
+	if err != nil {
+		t.Fatalf("recall limit=200: %v", err)
+	}
+
+	if got200Total := len(resp200.Memories) + len(resp200.Stubs); got200Total >= 151 {
+		t.Fatalf("expected token budget eviction below 151 items, got %d", got200Total)
+	}
+
+	ids20 := collectIDs(resp20)
+	ids200 := collectIDs(resp200)
+	if findID(ids20, genOverridden.MemoryID) != -1 || findID(ids200, genOverridden.MemoryID) != -1 {
+		t.Fatalf("overridden general memory %s leaked into recall output", genOverridden.MemoryID)
+	}
+
+	inMemories200 := false
+	for _, m := range resp200.Memories {
+		if m.MemoryID == genStrong.MemoryID {
+			inMemories200 = true
+			break
+		}
+	}
+	if !inMemories200 {
+		t.Fatalf("strong general hit %s evicted from resp200.Memories (memories=%d stubs=%d)", genStrong.MemoryID, len(resp200.Memories), len(resp200.Stubs))
+	}
+
+	pos20 := findID(ids20, genStrong.MemoryID)
+	pos200 := findID(ids200, genStrong.MemoryID)
+	if pos20 < 0 || pos200 < 0 || pos200 > pos20 {
+		t.Fatalf("general hit ranked worse at limit=200 than limit=20: pos20=%d pos200=%d", pos20, pos200)
+	}
+}

@@ -410,6 +410,7 @@ func SearchVectorTopK(ctx context.Context, db DBTX, workspaceID, inheritGeneral,
 		}
 		merged = append(merged, h)
 	}
+	sortVectorHits(merged)
 	return merged, nil
 }
 
@@ -486,7 +487,6 @@ func sortVectorHits(hits []VectorHit) {
 		}
 		return hits[i].Memory.MemoryID.String() > hits[j].Memory.MemoryID.String()
 	})
-	return hits, nil
 }
 
 // CreateMemoryTx inserts a new active memory_manifest entry plus v1 revision and citations.

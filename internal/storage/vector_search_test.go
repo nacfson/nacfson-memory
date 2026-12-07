@@ -216,3 +216,80 @@ func TestSearchVectorTopKDeterministicTieOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchVectorTopKInterleavesGeneralByRelevance(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+
+	idProj1 := uuid.MustParse("00000000-0000-7000-8000-000000000101")
+	idProj2 := uuid.MustParse("00000000-0000-7000-8000-000000000102")
+	idGenStrong := uuid.MustParse("00000000-0000-7000-8000-000000000201")
+	idGenOverridden := uuid.MustParse("00000000-0000-7000-8000-000000000202")
+
+	projHits := []VectorHit{
+		{
+			Memory: Memory{
+				MemoryID: idProj1, WorkspaceID: "proj", Durability: DurabilityDurable,
+				TopicKey: "shared-topic", Status: StatusActive, UpdatedAt: now,
+			},
+			CosineDistance: 0.60,
+		},
+		{
+			Memory: Memory{
+				MemoryID: idProj2, WorkspaceID: "proj", Durability: DurabilityDurable,
+				TopicKey: "proj-other", Status: StatusActive, UpdatedAt: now,
+			},
+			CosineDistance: 0.70,
+		},
+	}
+	genHits := []VectorHit{
+		{
+			Memory: Memory{
+				MemoryID: idGenOverridden, WorkspaceID: WorkspaceGeneral, Durability: DurabilityDurable,
+				TopicKey: "shared-topic", Status: StatusActive, UpdatedAt: now,
+			},
+			CosineDistance: 0.01,
+		},
+		{
+			Memory: Memory{
+				MemoryID: idGenStrong, WorkspaceID: WorkspaceGeneral, Durability: DurabilityDurable,
+				TopicKey: "general-unique", Status: StatusActive, UpdatedAt: now,
+			},
+			CosineDistance: 0.02,
+		},
+	}
+
+	db := &fakeVectorDBTX{
+		rowsFn: func(_ string, args []any) ([]VectorHit, error) {
+			wsID, _ := args[0].(string)
+			if wsID == "proj" {
+				return append([]VectorHit(nil), projHits...), nil
+			}
+			if wsID == WorkspaceGeneral {
+				return append([]VectorHit(nil), genHits...), nil
+			}
+			return nil, nil
+		},
+	}
+
+	got, err := SearchVectorTopK(ctx, db, "proj", InheritConstitutionAndDurable, "mock:1536", []float32{0.5}, 200)
+	if err != nil {
+		t.Fatalf("SearchVectorTopK failed: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 hits (overridden general excluded), got %d: %+v", len(got), got)
+	}
+	for _, h := range got {
+		if h.Memory.MemoryID == idGenOverridden {
+			t.Fatalf("overridden general hit %s should be excluded", idGenOverridden)
+		}
+	}
+	if got[0].Memory.MemoryID != idGenStrong {
+		t.Fatalf("expected non-overridden general hit %s at index 0, got %s (dist=%v)", idGenStrong, got[0].Memory.MemoryID, got[0].CosineDistance)
+	}
+	if got[1].Memory.MemoryID != idProj1 || got[2].Memory.MemoryID != idProj2 {
+		t.Fatalf("unexpected trailing project order: %s, %s", got[1].Memory.MemoryID, got[2].Memory.MemoryID)
+	}
+}

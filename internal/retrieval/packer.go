@@ -458,18 +458,46 @@ func FuseCandidates(projectWorkspaceID string, vecHits []storage.VectorHit, lexH
 		}
 	}
 
-	type acc struct {
-		mem   storage.Memory
-		score float64
-	}
-	byID := make(map[uuid.UUID]*acc, len(vecHits)+len(lexHits))
-	vecRank := 0
+	filteredVec := make([]storage.VectorHit, 0, len(vecHits))
 	for _, h := range vecHits {
 		if projectWorkspaceID != storage.WorkspaceGeneral && h.Memory.WorkspaceID == storage.WorkspaceGeneral {
 			if _, overridden := projectTopics[h.Memory.TopicKey]; overridden {
 				continue
 			}
 		}
+		filteredVec = append(filteredVec, h)
+	}
+	sort.SliceStable(filteredVec, func(i, j int) bool {
+		return filteredVec[i].CosineDistance < filteredVec[j].CosineDistance
+	})
+
+	filteredLex := make([]search.LexicalHit, 0, len(lexHits))
+	hasProjectLex := false
+	hasGeneralLex := false
+	for _, h := range lexHits {
+		if projectWorkspaceID != storage.WorkspaceGeneral && h.Memory.WorkspaceID == storage.WorkspaceGeneral {
+			if _, overridden := projectTopics[h.Memory.TopicKey]; overridden {
+				continue
+			}
+			hasGeneralLex = true
+		} else if h.Memory.WorkspaceID == projectWorkspaceID {
+			hasProjectLex = true
+		}
+		filteredLex = append(filteredLex, h)
+	}
+	if hasProjectLex && hasGeneralLex {
+		sort.SliceStable(filteredLex, func(i, j int) bool {
+			return filteredLex[i].Score > filteredLex[j].Score
+		})
+	}
+
+	type acc struct {
+		mem   storage.Memory
+		score float64
+	}
+	byID := make(map[uuid.UUID]*acc, len(filteredVec)+len(filteredLex))
+	vecRank := 0
+	for _, h := range filteredVec {
 		vecRank++
 		entry, ok := byID[h.Memory.MemoryID]
 		if !ok {
@@ -480,12 +508,7 @@ func FuseCandidates(projectWorkspaceID string, vecHits []storage.VectorHit, lexH
 	}
 
 	lexRank := 0
-	for _, h := range lexHits {
-		if projectWorkspaceID != storage.WorkspaceGeneral && h.Memory.WorkspaceID == storage.WorkspaceGeneral {
-			if _, overridden := projectTopics[h.Memory.TopicKey]; overridden {
-				continue
-			}
-		}
+	for _, h := range filteredLex {
 		lexRank++
 		entry, ok := byID[h.Memory.MemoryID]
 		if !ok {
@@ -536,13 +559,21 @@ func PackRecall(budget int, constitution []storage.Memory, ranked []RankedHit, e
 	constitutionCap := minInt(500, budget/2)
 	stubHeadroom := minInt(200, budget/4)
 
+	envelopeTokens := countSerializedTokens(RecallResponse{
+		Memories:          []RecalledMemory{},
+		Stubs:             []MemoryStub{},
+		ManifestETag:      etag,
+		WorkspaceRevision: wsRev,
+		Degraded:          degraded,
+	})
+
 	constMemories := make([]RecalledMemory, 0, len(constitution))
 	constStubs := make([]MemoryStub, 0)
 	constTokensUsed := 0
 
 	for _, c := range constitution {
 		rm := toRecalledMemory(c, nil)
-		tok := estimateMemoryJSONTokens(c, 0)
+		tok := countSerializedTokens(rm) + 1
 		if len(constMemories) == 0 || constTokensUsed+tok <= constitutionCap {
 			constMemories = append(constMemories, rm)
 			constTokensUsed += tok
@@ -552,22 +583,42 @@ func PackRecall(budget int, constitution []storage.Memory, ranked []RankedHit, e
 	}
 
 	directBudget := budget - stubHeadroom
-	if directBudget < constTokensUsed {
-		directBudget = constTokensUsed
+	if directBudget < envelopeTokens+constTokensUsed {
+		directBudget = envelopeTokens + constTokensUsed
 	}
+	const minMemoryJSONTokens = 48
 	hitMemories := make([]RecalledMemory, 0, len(ranked))
-	hitStubs := make([]MemoryStub, 0)
-	usedTokens := constTokensUsed
+	overflowStubs := make([]MemoryStub, 0)
+	usedTokens := envelopeTokens + constTokensUsed
 
 	for _, r := range ranked {
 		rm := toRecalledMemory(r.Memory, r.Dependencies)
-		tok := estimateMemoryJSONTokens(r.Memory, len(r.Dependencies))
+		if usedTokens+minMemoryJSONTokens > directBudget {
+			overflowStubs = append(overflowStubs, toMemoryStub(rm))
+			continue
+		}
+		tok := countSerializedTokens(rm) + 1
 		if usedTokens+tok <= directBudget {
 			hitMemories = append(hitMemories, rm)
 			usedTokens += tok
 		} else {
-			hitStubs = append(hitStubs, toMemoryStub(rm))
+			overflowStubs = append(overflowStubs, toMemoryStub(rm))
 		}
+	}
+
+	stubBudget := budget - usedTokens
+	stubTokensUsed := 0
+	for _, s := range constStubs {
+		stubTokensUsed += countSerializedTokens(s) + 1
+	}
+	hitStubs := make([]MemoryStub, 0)
+	for _, s := range overflowStubs {
+		est := countSerializedTokens(s) + 1
+		if stubTokensUsed+est > stubBudget {
+			break
+		}
+		hitStubs = append(hitStubs, s)
+		stubTokensUsed += est
 	}
 
 	constCount := len(constMemories)
@@ -636,15 +687,6 @@ func PackRecall(budget int, constitution []storage.Memory, ranked []RankedHit, e
 
 	resp.SerializedTokens = curTokens
 	return resp
-}
-
-func estimateMemoryJSONTokens(m storage.Memory, depCount int) int {
-	bodyToks := m.TokenCount
-	if bodyToks <= 0 {
-		bodyToks = curation.CountTokens(m.Body)
-	}
-	stubToks := curation.CountTokens(m.SummaryStub)
-	return bodyToks + stubToks + 52 + depCount*48
 }
 
 func dropLowestNonDriftedDep(resp *RecallResponse, constCount int) bool {
