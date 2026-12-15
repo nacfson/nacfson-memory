@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nacfson/nacfson-memory/internal/config"
 )
 
 func TestLoadSamplesAndMockFixtures(t *testing.T) {
@@ -174,5 +176,33 @@ func TestFinalizeReportGates(t *testing.T) {
 	failBoundary.Suites = make(map[string]SuiteSummary)
 	if finalizeReport(&failBoundary) {
 		t.Fatalf("expected boundary violation to fail report")
+	}
+}
+
+func TestEvalRiverConfigJobTimeout(t *testing.T) {
+	httpShort := config.Config{
+		ChatMode:       config.ChatModeHTTP,
+		CuratorTimeout: 30 * time.Second,
+	}
+	if got := evalRiverConfig(nil, httpShort.EffectiveCuratorTimeout()).JobTimeout; got != 5*time.Minute {
+		t.Fatalf("JobTimeout for 30s HTTP curator = %s, want 5m0s floor", got)
+	}
+
+	agentDefault := config.Config{
+		ChatMode:         config.ChatModeAgent,
+		CuratorTimeout:   30 * time.Second,
+		ChatAgentTimeout: config.DefaultChatAgentTimeout,
+	}
+	if got := evalRiverConfig(nil, agentDefault.EffectiveCuratorTimeout()).JobTimeout; got != 5*time.Minute {
+		t.Fatalf("JobTimeout for default 120s agent = %s, want 5m0s floor", got)
+	}
+
+	agentLong := config.Config{
+		ChatMode:         config.ChatModeAgent,
+		CuratorTimeout:   30 * time.Second,
+		ChatAgentTimeout: 3 * time.Minute,
+	}
+	if got := evalRiverConfig(nil, agentLong.EffectiveCuratorTimeout()).JobTimeout; got != 6*time.Minute+30*time.Second {
+		t.Fatalf("JobTimeout for 3m agent = %s, want 6m30s", got)
 	}
 }

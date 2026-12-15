@@ -265,15 +265,6 @@ func TestServeRiverConfigJobTimeout(t *testing.T) {
 	if got := serveRiverConfig(longCfg, nil, nil).JobTimeout; got != 6*time.Minute+30*time.Second {
 		t.Fatalf("JobTimeout for 3m curator = %s, want 6m30s", got)
 	}
-
-	agentCfg := config.Config{
-		ChatMode:         config.ChatModeAgent,
-		CuratorTimeout:   30 * time.Second,
-		ChatAgentTimeout: 3 * time.Minute,
-	}
-	if got := serveRiverConfig(agentCfg, nil, nil).JobTimeout; got != 6*time.Minute+30*time.Second {
-		t.Fatalf("JobTimeout for 3m agent timeout = %s, want 6m30s", got)
-	}
 }
 
 func TestBuildCuratorRejectsAgentInServeMode(t *testing.T) {

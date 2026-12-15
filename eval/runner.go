@@ -637,6 +637,17 @@ func MockFixtures() []Sample {
 	}
 }
 
+func evalRiverConfig(workers *river.Workers, curatorTimeout time.Duration) *river.Config {
+	return &river.Config{
+		Queues:            storage.RiverQueues(),
+		Workers:           workers,
+		FetchCooldown:     20 * time.Millisecond,
+		FetchPollInterval: 50 * time.Millisecond,
+		JobTimeout:        curation.RiverJobTimeout(curatorTimeout),
+		TestOnly:          true,
+	}
+}
+
 // Run executes the requested evaluation suites using an embedded in-process River client.
 func (r *Runner) Run(ctx context.Context, opts RunOptions) (EvalReport, error) {
 	maxToks := retrieval.ClampMaxTokens(opts.MaxTokens)
@@ -705,13 +716,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (EvalReport, error) {
 		Logger:            r.logger,
 		SnoozeDuration:    100 * time.Millisecond,
 	})
-	riverClient, err := river.NewClient(riverpgxv5.New(r.store.CurationPool), &river.Config{
-		Queues:            storage.RiverQueues(),
-		Workers:           workers,
-		FetchCooldown:     20 * time.Millisecond,
-		FetchPollInterval: 50 * time.Millisecond,
-		TestOnly:          true,
-	})
+	riverClient, err := river.NewClient(riverpgxv5.New(r.store.CurationPool), evalRiverConfig(workers, r.cfg.EffectiveCuratorTimeout()))
 	if err != nil {
 		return EvalReport{}, fmt.Errorf("init embedded eval River client: %w", err)
 	}
