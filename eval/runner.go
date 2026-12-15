@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -405,7 +406,11 @@ func (c *chatHelper) completeWithUsage(ctx context.Context, systemPrompt, userPr
 	defer cancel()
 
 	if c.agentTurn != nil {
-		reply, err := c.agentTurn(reqCtx, renderEvalAgentPrompt(systemPrompt, userPrompt))
+		prompt := renderEvalAgentPrompt(systemPrompt, userPrompt)
+		if len(prompt) > curation.MaxPaseoAgentPromptBytes {
+			return "", ChatUsage{Present: false}, fmt.Errorf("eval agent prompt size %d bytes exceeds safe argv limit %d bytes", len(prompt), curation.MaxPaseoAgentPromptBytes)
+		}
+		reply, err := c.agentTurn(reqCtx, prompt)
 		if err != nil {
 			return "", ChatUsage{Present: false}, fmt.Errorf("call eval agent: %w", err)
 		}
@@ -464,6 +469,62 @@ func renderEvalAgentPrompt(systemPrompt, userPrompt string) string {
 		systemPrompt,
 		userPrompt,
 	)
+}
+
+func boundEvalRecalledContextJSON(raw string, maxBytes int) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	var resp retrieval.RecallResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err == nil && (len(resp.Memories) > 0 || len(resp.Stubs) > 0) {
+		resp.Stubs = []retrieval.MemoryStub{}
+		if b, mErr := json.Marshal(resp); mErr == nil && len(b) <= maxBytes {
+			return string(b)
+		}
+		for _, capBytes := range []int{4096, 2048, 1024, 512, 256} {
+			for i := range resp.Memories {
+				resp.Memories[i].Body = clampEvalUTF8(resp.Memories[i].Body, capBytes)
+			}
+			if b, mErr := json.Marshal(resp); mErr == nil && len(b) <= maxBytes {
+				return string(b)
+			}
+		}
+		for len(resp.Memories) > 0 {
+			resp.Memories = resp.Memories[:len(resp.Memories)-1]
+			if b, mErr := json.Marshal(resp); mErr == nil && len(b) <= maxBytes {
+				return string(b)
+			}
+		}
+	}
+	return clampEvalUTF8(raw, maxBytes)
+}
+
+func clampEvalUTF8(s string, maxBytes int) string {
+	const truncSuffix = "... [truncated]"
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= len(truncSuffix) {
+		return truncateEvalUTF8Bytes(s, maxBytes)
+	}
+	return truncateEvalUTF8Bytes(s, maxBytes-len(truncSuffix)) + truncSuffix
+}
+
+func truncateEvalUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func (c *chatHelper) postCompletion(ctx context.Context, systemPrompt, userPrompt string, seed *int64) (int, []byte, error) {
@@ -537,6 +598,12 @@ func (r *OpenAIReader) Answer(ctx context.Context, question, recalledContextJSON
 
 func (r *OpenAIReader) AnswerWithUsage(ctx context.Context, question, recalledContextJSON string) (string, ChatUsage, error) {
 	const sysPrompt = "Answer the question concisely and accurately using ONLY the provided recalled JSON memory context. If the context does not specify the answer, say 'unknown'."
+	if r.chat.agentTurn != nil {
+		baseLen := len(renderEvalAgentPrompt(sysPrompt, fmt.Sprintf("Recalled Context JSON:\n\n\nQuestion: %s", question)))
+		if avail := curation.MaxPaseoAgentPromptBytes - baseLen; avail > 0 && len(recalledContextJSON) > avail {
+			recalledContextJSON = boundEvalRecalledContextJSON(recalledContextJSON, avail)
+		}
+	}
 	userPrompt := fmt.Sprintf("Recalled Context JSON:\n%s\n\nQuestion: %s", recalledContextJSON, question)
 	return r.chat.completeWithUsage(ctx, sysPrompt, userPrompt, nil)
 }
@@ -579,6 +646,12 @@ func (j *OpenAIJudge) Grade(ctx context.Context, question, expected, predicted s
 
 func (j *OpenAIJudge) GradeWithUsage(ctx context.Context, question, expected, predicted string, seed int64) (bool, string, ChatUsage, error) {
 	const sysPrompt = `You are a strict grading judge. Return JSON only: {"verdict":"correct"|"incorrect","rationale":"..."}. Grade "correct" ONLY if the predicted answer conveys the same factual answer as the expected answer.`
+	if j.chat.agentTurn != nil {
+		baseLen := len(renderEvalAgentPrompt(sysPrompt, fmt.Sprintf("Question: %s\nExpected Answer: %s\nPredicted Answer: ", question, expected)))
+		if avail := curation.MaxPaseoAgentPromptBytes - baseLen; avail > 0 && len(predicted) > avail {
+			predicted = clampEvalUTF8(predicted, avail)
+		}
+	}
 	userPrompt := fmt.Sprintf("Question: %s\nExpected Answer: %s\nPredicted Answer: %s", question, expected, predicted)
 	out, usage, err := j.chat.completeWithUsage(ctx, sysPrompt, userPrompt, &seed)
 	if err != nil {

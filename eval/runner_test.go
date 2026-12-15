@@ -22,6 +22,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/nacfson/nacfson-memory/internal/config"
+	"github.com/nacfson/nacfson-memory/internal/curation"
 	"github.com/nacfson/nacfson-memory/internal/retrieval"
 	"github.com/nacfson/nacfson-memory/internal/service"
 )
@@ -1414,4 +1415,171 @@ func TestRunFingerprintAgentMode(t *testing.T) {
 			t.Fatalf("%s: expected fingerprint mismatch, got %v", name, err)
 		}
 	}
+}
+
+func TestAgentReaderAndJudgeBoundOversizedPrompts(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("structured RecallResponse JSON over 128 KiB is bounded and remains valid JSON", func(t *testing.T) {
+		memories := make([]retrieval.RecalledMemory, 20)
+		for i := range memories {
+			memories[i] = retrieval.RecalledMemory{
+				MemoryID:      uuid.New(),
+				WorkspaceID:   "ws-eval",
+				Durability:    "durable",
+				TopicKey:      fmt.Sprintf("topic-%02d", i),
+				CurationState: "curated",
+				Version:       1,
+				SummaryStub:   "Postgres port note",
+				Body:          strings.Repeat("M", 8*1024),
+			}
+		}
+		stubs := []retrieval.MemoryStub{
+			{
+				MemoryID:      uuid.New(),
+				WorkspaceID:   "ws-eval",
+				Durability:    "working",
+				TopicKey:      "stub-1",
+				CurationState: "curated",
+				Version:       1,
+				SummaryStub:   "Overflow stub",
+				Expandable:    true,
+			},
+		}
+		resp := retrieval.RecallResponse{
+			Memories: memories,
+			Stubs:    stubs,
+		}
+		rawBytes, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshal RecallResponse: %v", err)
+		}
+		if len(rawBytes) <= 128*1024 {
+			t.Fatalf("expected oversized RecallResponse > 128 KiB, got %d", len(rawBytes))
+		}
+
+		var capturedPrompt string
+		reader, err := NewAgentReader(AgentChatConfig{
+			Turn: func(_ context.Context, prompt string) (string, error) {
+				capturedPrompt = prompt
+				return "5432", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentReader: %v", err)
+		}
+
+		const question = "What port is Postgres on?"
+		ans, _, err := reader.AnswerWithUsage(ctx, question, string(rawBytes))
+		if err != nil {
+			t.Fatalf("AnswerWithUsage failed on oversized RecallResponse: %v", err)
+		}
+		if ans != "5432" {
+			t.Fatalf("unexpected answer %q", ans)
+		}
+		if len(capturedPrompt) > curation.MaxPaseoAgentPromptBytes {
+			t.Fatalf("capturedPrompt size %d exceeds MaxPaseoAgentPromptBytes %d", len(capturedPrompt), curation.MaxPaseoAgentPromptBytes)
+		}
+		const wantSuffix = "\n\nQuestion: " + question
+		if !strings.HasSuffix(capturedPrompt, wantSuffix) {
+			t.Fatalf("capturedPrompt did not preserve question suffix")
+		}
+		const ctxMarker = "Recalled Context JSON:\n"
+		ctxStart := strings.Index(capturedPrompt, ctxMarker)
+		if ctxStart < 0 {
+			t.Fatal("missing recalled context marker")
+		}
+		jsonSlice := capturedPrompt[ctxStart+len(ctxMarker) : len(capturedPrompt)-len(wantSuffix)]
+		var parsed retrieval.RecallResponse
+		if err := json.Unmarshal([]byte(jsonSlice), &parsed); err != nil {
+			t.Fatalf("bounded recalled context is not valid RecallResponse JSON: %v", err)
+		}
+		if len(parsed.Stubs) != 0 {
+			t.Fatalf("expected stubs dropped first, got %d stubs", len(parsed.Stubs))
+		}
+		if len(parsed.Memories) == 0 {
+			t.Fatal("expected bounded RecallResponse to retain memories")
+		}
+	})
+
+	t.Run("unstructured oversized recalledContextJSON is clamped below argv limit", func(t *testing.T) {
+		var capturedPrompt string
+		reader, err := NewAgentReader(AgentChatConfig{
+			Turn: func(_ context.Context, prompt string) (string, error) {
+				capturedPrompt = prompt
+				return "unknown", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentReader: %v", err)
+		}
+
+		const question = "What port is Postgres on?"
+		oversizedRaw := strings.Repeat("R", 140*1024)
+		ans, _, err := reader.AnswerWithUsage(ctx, question, oversizedRaw)
+		if err != nil || ans != "unknown" {
+			t.Fatalf("AnswerWithUsage failed: ans=%q err=%v", ans, err)
+		}
+		if len(capturedPrompt) > curation.MaxPaseoAgentPromptBytes {
+			t.Fatalf("capturedPrompt size %d exceeds MaxPaseoAgentPromptBytes %d", len(capturedPrompt), curation.MaxPaseoAgentPromptBytes)
+		}
+		if !strings.HasSuffix(capturedPrompt, "\n\nQuestion: "+question) {
+			t.Fatalf("capturedPrompt did not preserve Question verbatim")
+		}
+	})
+
+	t.Run("oversized judge predicted answer is clamped below argv limit", func(t *testing.T) {
+		var capturedPrompt string
+		judge, err := NewAgentJudge(AgentChatConfig{
+			Turn: func(_ context.Context, prompt string) (string, error) {
+				capturedPrompt = prompt
+				return `{"verdict":"correct","rationale":"matches"}`, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentJudge: %v", err)
+		}
+
+		const question = "What port is Postgres on?"
+		const expected = "5432"
+		predicted := strings.Repeat("P", 140*1024)
+		ok, _, _, err := judge.GradeWithUsage(ctx, question, expected, predicted, 1)
+		if err != nil || !ok {
+			t.Fatalf("GradeWithUsage failed: ok=%v err=%v", ok, err)
+		}
+		if len(capturedPrompt) > curation.MaxPaseoAgentPromptBytes {
+			t.Fatalf("capturedPrompt size %d exceeds MaxPaseoAgentPromptBytes %d", len(capturedPrompt), curation.MaxPaseoAgentPromptBytes)
+		}
+		wantHeader := fmt.Sprintf("Question: %s\nExpected Answer: %s\nPredicted Answer: ", question, expected)
+		if !strings.Contains(capturedPrompt, wantHeader) {
+			t.Fatalf("capturedPrompt did not preserve Question and Expected Answer verbatim")
+		}
+	})
+
+	t.Run("irreducible oversized question fails explicitly before calling Turn", func(t *testing.T) {
+		var called bool
+		turn := func(_ context.Context, _ string) (string, error) {
+			called = true
+			return "should not run", nil
+		}
+		reader, err := NewAgentReader(AgentChatConfig{Turn: turn})
+		if err != nil {
+			t.Fatalf("NewAgentReader: %v", err)
+		}
+		judge, err := NewAgentJudge(AgentChatConfig{Turn: turn})
+		if err != nil {
+			t.Fatalf("NewAgentJudge: %v", err)
+		}
+
+		hugeQuestion := strings.Repeat("q", curation.MaxPaseoAgentPromptBytes+1)
+		if _, _, err := reader.AnswerWithUsage(ctx, hugeQuestion, "{}"); err == nil || !strings.Contains(err.Error(), "argv limit") {
+			t.Fatalf("expected reader argv limit error, got %v", err)
+		}
+		if _, _, _, err := judge.GradeWithUsage(ctx, hugeQuestion, "5432", "5432", 1); err == nil || !strings.Contains(err.Error(), "argv limit") {
+			t.Fatalf("expected judge argv limit error, got %v", err)
+		}
+		if called {
+			t.Fatal("expected irreducible oversized prompts rejected before invoking Turn")
+		}
+	})
 }
