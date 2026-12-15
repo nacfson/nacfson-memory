@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -22,27 +24,278 @@ import (
 	"github.com/nacfson/nacfson-memory/internal/storage"
 )
 
-const defaultCuratorTimeout = 30 * time.Second
+const (
+	defaultCuratorTimeout   = 30 * time.Second
+	defaultAgentTurnTimeout = 120 * time.Second
+	paseoDeleteTimeout      = 5 * time.Second
+)
+
+// AgentTurnFunc executes a single stateless headless-agent turn for prompt and returns
+// the assistant's reply text. Usage token counts are not reported by this transport.
+type AgentTurnFunc func(ctx context.Context, prompt string) (string, error)
+
+// PaseoAgentConfig configures a Paseo CLI headless-agent turn runner.
+type PaseoAgentConfig struct {
+	Binary   string
+	Provider string
+	Model    string
+	Timeout  time.Duration
+}
+
+// AgentCuratorConfig configures an agent-backed Curator client.
+type AgentCuratorConfig struct {
+	Turn         AgentTurnFunc
+	ProviderName string
+	Model        string
+	Timeout      time.Duration
+}
+
+type cmdRunnerFunc func(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error)
+
+func execCommandRunner(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+type paseoRunOutput struct {
+	AgentID  string `json:"agentId"`
+	Status   string `json:"status"`
+	Provider string `json:"provider"`
+}
+
+type paseoLogsOutput struct {
+	AgentID string         `json:"agentId"`
+	Items   []paseoLogItem `json:"items"`
+}
+
+type paseoLogItem struct {
+	Type      string `json:"type"`
+	Text      string `json:"text"`
+	Error     string `json:"error"`
+	MessageID string `json:"messageId"`
+}
+
+// NewPaseoAgentTurn constructs an AgentTurnFunc backed by the Paseo CLI
+// (`paseo agent run ... --json` followed by `paseo --json agent logs <id>` and cleanup delete).
+func NewPaseoAgentTurn(cfg PaseoAgentConfig) (AgentTurnFunc, error) {
+	return newPaseoAgentTurnWithRunner(cfg, execCommandRunner)
+}
+
+func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (AgentTurnFunc, error) {
+	provider := strings.TrimSpace(cfg.Provider)
+	if provider == "" {
+		return nil, errors.New("agent provider is required")
+	}
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		return nil, errors.New("agent model is required")
+	}
+	binary := strings.TrimSpace(cfg.Binary)
+	if binary == "" {
+		binary = "paseo"
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultAgentTurnTimeout
+	}
+	if runCmd == nil {
+		runCmd = execCommandRunner
+	}
+
+	return func(ctx context.Context, prompt string) (string, error) {
+		turnCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := turnCtx.Err(); err != nil {
+			return "", err
+		}
+
+		waitDur := timeout
+		if dl, ok := turnCtx.Deadline(); ok {
+			if rem := time.Until(dl); rem < waitDur {
+				waitDur = rem
+			}
+		}
+		waitArg := formatPaseoWaitTimeout(waitDur)
+
+		runStdout, runStderr, err := runCmd(
+			turnCtx,
+			binary,
+			"agent", "run",
+			"--title", "mem1-chat-turn",
+			"--provider", provider,
+			"--model", model,
+			"--wait-timeout", waitArg,
+			"--json",
+			"--",
+			prompt,
+		)
+		if err != nil {
+			return "", formatCmdFailure("paseo agent run", err, runStderr, runStdout)
+		}
+
+		var runOut paseoRunOutput
+		if err := json.Unmarshal(runStdout, &runOut); err != nil {
+			return "", fmt.Errorf("decode paseo agent run output: %w", err)
+		}
+		agentID := strings.TrimSpace(runOut.AgentID)
+		if agentID == "" {
+			return "", errors.New("paseo agent run output missing agentId")
+		}
+		defer func() {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), paseoDeleteTimeout)
+			defer cleanCancel()
+			_, _, _ = runCmd(cleanCtx, binary, "agent", "delete", agentID, "--json")
+		}()
+
+		if runOut.Status != "completed" {
+			return "", fmt.Errorf("paseo agent turn finished with status %q (expected \"completed\")", runOut.Status)
+		}
+
+		logStdout, logStderr, err := runCmd(turnCtx, binary, "--json", "agent", "logs", agentID)
+		if err != nil {
+			return "", formatCmdFailure("paseo agent logs", err, logStderr, logStdout)
+		}
+
+		var logsOut paseoLogsOutput
+		if err := json.Unmarshal(logStdout, &logsOut); err != nil {
+			return "", fmt.Errorf("decode paseo agent logs output: %w", err)
+		}
+		return extractAssistantMessage(logsOut.Items)
+	}, nil
+}
+
+func formatPaseoWaitTimeout(d time.Duration) string {
+	secs := int(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return fmt.Sprintf("%ds", secs)
+}
+
+func formatCmdFailure(op string, err error, stderr, stdout []byte) error {
+	detail := capSnippet(stderr, 512)
+	if detail == "" {
+		detail = capSnippet(stdout, 512)
+	}
+	if detail == "" {
+		return fmt.Errorf("%s failed: %w", op, err)
+	}
+	return fmt.Errorf("%s failed: %w: %s", op, err, detail)
+}
+
+func capSnippet(b []byte, maxBytes int) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) <= maxBytes {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxBytes], "") + "..."
+}
+
+func extractAssistantMessage(items []paseoLogItem) (string, error) {
+	lastIdx := -1
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].Type == "assistant_message" && strings.TrimSpace(items[i].Text) != "" {
+			lastIdx = i
+			break
+		}
+	}
+	if lastIdx == -1 {
+		for i := len(items) - 1; i >= 0; i-- {
+			if items[i].Type == "error" {
+				errText := strings.TrimSpace(items[i].Text)
+				if errText == "" {
+					errText = strings.TrimSpace(items[i].Error)
+				}
+				if errText != "" {
+					return "", fmt.Errorf("paseo agent returned no assistant message (agent error: %s)", errText)
+				}
+			}
+		}
+		return "", errors.New("paseo agent logs contained no assistant_message")
+	}
+
+	targetMsgID := strings.TrimSpace(items[lastIdx].MessageID)
+	var parts []string
+	if targetMsgID != "" {
+		for i := 0; i <= lastIdx; i++ {
+			if items[i].Type == "assistant_message" && strings.TrimSpace(items[i].MessageID) == targetMsgID && items[i].Text != "" {
+				parts = append(parts, items[i].Text)
+			}
+		}
+	} else {
+		start := lastIdx
+		for start > 0 {
+			prev := items[start-1]
+			if prev.Type != "assistant_message" || strings.TrimSpace(prev.MessageID) != "" {
+				break
+			}
+			start--
+		}
+		for i := start; i <= lastIdx; i++ {
+			if items[i].Text != "" {
+				parts = append(parts, items[i].Text)
+			}
+		}
+	}
+
+	joined := strings.TrimSpace(strings.Join(parts, ""))
+	if joined == "" {
+		return "", errors.New("paseo agent logs contained empty assistant_message")
+	}
+	return joined, nil
+}
 
 // OpenAICuratorConfig configures an OpenAI-compatible /chat/completions Curator client.
 type OpenAICuratorConfig struct {
-	BaseURL      string
-	APIKey       string
-	Model        string
-	ProviderName string
-	Timeout      time.Duration
-	HTTPClient   *http.Client
+	BaseURL           string
+	APIKey            string
+	Model             string
+	ProviderName      string
+	ProviderSessionID string
+	Timeout           time.Duration
+	HTTPClient        *http.Client
 }
 
-// OpenAICurator invokes a structured-output OpenAI-compatible chat model for curation.
+// OpenAICurator invokes a structured-output OpenAI-compatible chat model or headless agent for curation.
 type OpenAICurator struct {
-	endpoint      string
-	apiKey        string
-	model         string
-	providerName  string
-	timeout       time.Duration
-	client        *http.Client
-	useJSONObject atomic.Bool
+	endpoint          string
+	apiKey            string
+	model             string
+	providerName      string
+	providerSessionID string
+	timeout           time.Duration
+	client            *http.Client
+	agentTurn         AgentTurnFunc
+	useJSONObject     atomic.Bool
+}
+
+// NewAgentCurator validates cfg and initializes a Curator backed by a single-turn AgentTurnFunc.
+func NewAgentCurator(cfg AgentCuratorConfig) (*OpenAICurator, error) {
+	if cfg.Turn == nil {
+		return nil, errors.New("curator agent turn function is required")
+	}
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		return nil, errors.New("curator model is required")
+	}
+	providerName := strings.TrimSpace(cfg.ProviderName)
+	if providerName == "" {
+		providerName = "agent"
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultAgentTurnTimeout
+	}
+	return &OpenAICurator{
+		model:        model,
+		providerName: providerName,
+		timeout:      timeout,
+		agentTurn:    cfg.Turn,
+	}, nil
 }
 
 // NewOpenAICurator validates cfg and initializes an OpenAICurator.
@@ -81,12 +334,13 @@ func NewOpenAICurator(cfg OpenAICuratorConfig) (*OpenAICurator, error) {
 	}
 
 	return &OpenAICurator{
-		endpoint:     u.String(),
-		apiKey:       strings.TrimSpace(cfg.APIKey),
-		model:        model,
-		providerName: providerName,
-		timeout:      timeout,
-		client:       client,
+		endpoint:          u.String(),
+		apiKey:            strings.TrimSpace(cfg.APIKey),
+		model:             model,
+		providerName:      providerName,
+		providerSessionID: strings.TrimSpace(cfg.ProviderSessionID),
+		timeout:           timeout,
+		client:            client,
 	}, nil
 }
 
@@ -185,8 +439,12 @@ type chatCompletionResponse struct {
 // context injection (I1..In, M1..Mk), compiles the output via CompileRawPlan, and performs
 // at most one feedback-guided repair pass if compilation or local validation fails.
 func (c *OpenAICurator) CurateBatch(ctx context.Context, req CurateRequest) (CuratePlan, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
+	reqCtx := ctx
+	if c.agentTurn == nil {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
 
 	aliases := BuildAliasTable(req)
 	userJSON, err := json.Marshal(aliases.BuildPromptPayload())
@@ -284,6 +542,9 @@ func localValidationContext(req CurateRequest) ValidationContext {
 // invokeAndDecode issues one chat completion call and adds it to usage. decoded reports
 // whether a 2xx response envelope was decoded, which is when the provider reports usage.
 func (c *OpenAICurator) invokeAndDecode(ctx context.Context, messages []chatMessage, usage *CurateUsage) (content string, decoded bool, err error) {
+	if c.agentTurn != nil {
+		return c.invokeAgentTurn(ctx, messages, usage)
+	}
 	usage.APICalls++
 	status, body, err := c.sendChatWithFormatFallback(ctx, messages)
 	if err != nil {
@@ -307,6 +568,36 @@ func (c *OpenAICurator) invokeAndDecode(ctx context.Context, messages []chatMess
 		return "", true, fmt.Errorf("%w: missing choices content", ErrMalformedPlan)
 	}
 	return resp.Choices[0].Message.Content, true, nil
+}
+
+func (c *OpenAICurator) invokeAgentTurn(ctx context.Context, messages []chatMessage, usage *CurateUsage) (string, bool, error) {
+	usage.APICalls++
+	turnCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	reply, err := c.agentTurn(turnCtx, renderCuratorAgentPrompt(messages))
+	if err != nil {
+		return "", false, fmt.Errorf("call curator agent: %w", err)
+	}
+	trimmed := strings.TrimSpace(reply)
+	if trimmed == "" {
+		return "", true, fmt.Errorf("%w: empty agent response", ErrMalformedPlan)
+	}
+	return trimmed, true, nil
+}
+
+func renderCuratorAgentPrompt(messages []chatMessage) string {
+	var b strings.Builder
+	b.WriteString("Do not use any tools, do not read files, and do not run commands. Respond in this turn with ONLY strictly valid JSON matching the requested schema (no prose, no markdown fences, no commentary).\n\n")
+	for _, msg := range messages {
+		b.WriteString("[")
+		b.WriteString(strings.ToUpper(strings.TrimSpace(msg.Role)))
+		b.WriteString("]\n")
+		b.WriteString(msg.Content)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("[RESPONSE FORMAT]\nReturn ONLY a single valid JSON object matching {\"mutations\":[...]}.")
+	return b.String()
 }
 
 func (c *OpenAICurator) sendChatWithFormatFallback(ctx context.Context, messages []chatMessage) (int, []byte, error) {
@@ -344,6 +635,9 @@ func (c *OpenAICurator) doChatMessages(ctx context.Context, messages []chatMessa
 	httpReq.Header.Set("Content-Type", "application/json")
 	if c.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	if c.providerSessionID != "" {
+		httpReq.Header.Set("x-opencode-session", c.providerSessionID)
 	}
 
 	resp, err := c.client.Do(httpReq)

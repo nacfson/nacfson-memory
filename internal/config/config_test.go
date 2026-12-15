@@ -211,3 +211,165 @@ func TestLoadValidationErrorsAndZDR(t *testing.T) {
 		t.Fatalf("expected allowNonZDR override to succeed, got %v", err)
 	}
 }
+
+func TestLoadProviderSessionIDOptional(t *testing.T) {
+	liveEvalEnv := func() map[string]string {
+		return map[string]string{
+			"MEM1_DATABASE_URL":         "postgres://mem1:mem1@127.0.0.1:5432/mem1",
+			"MEM1_CURATOR_PROVIDER":     ProviderOpenAICompat,
+			"MEM1_CURATOR_BASE_URL":     "https://api.openai.com/v1",
+			"MEM1_CURATOR_MODEL":        "gpt-4.1-mini",
+			"MEM1_CURATOR_API_KEY":      "sk-curator",
+			"MEM1_EMBED_PROVIDER":       ProviderOpenAICompat,
+			"MEM1_EMBED_BASE_URL":       "https://api.openai.com/v1",
+			"MEM1_EMBED_API_KEY":        "sk-embed",
+			"MEM1_EVAL_READER_BASE_URL": "https://api.openai.com/v1",
+			"MEM1_EVAL_READER_MODEL":    "gpt-4.1-mini",
+			"MEM1_EVAL_READER_API_KEY":  "sk-reader",
+			"MEM1_EVAL_JUDGE_BASE_URL":  "https://api.openai.com/v1",
+			"MEM1_EVAL_JUDGE_MODEL":     "gpt-4.1",
+			"MEM1_EVAL_JUDGE_API_KEY":   "sk-judge",
+		}
+	}
+
+	// Absent and whitespace-only values leave ProviderSessionID empty and stay valid across modes.
+	for _, raw := range []string{"", "   \t  "} {
+		for _, tc := range []struct {
+			mode string
+			env  map[string]string
+		}{
+			{mode: ModeMigrate, env: map[string]string{"MEM1_DATABASE_URL": "postgres://mem1:mem1@127.0.0.1:5432/mem1"}},
+			{mode: ModeServe, env: baseValidServeEnv()},
+			{mode: ModeEval, env: liveEvalEnv()},
+		} {
+			if raw != "" {
+				tc.env["MEM1_PROVIDER_SESSION_ID"] = raw
+			}
+			cfg, err := LoadFromLookup(tc.mode, envLookup(tc.env))
+			if err != nil {
+				t.Fatalf("mode %s with raw=%q failed unexpectedly: %v", tc.mode, raw, err)
+			}
+			if cfg.ProviderSessionID != "" {
+				t.Fatalf("mode %s expected empty ProviderSessionID, got %q", tc.mode, cfg.ProviderSessionID)
+			}
+			if tc.mode == ModeEval {
+				if err := cfg.ValidateEvalLive(); err != nil {
+					t.Fatalf("ValidateEvalLive failed without MEM1_PROVIDER_SESSION_ID: %v", err)
+				}
+			}
+		}
+	}
+
+	// Non-empty value is parsed and trimmed.
+	env := liveEvalEnv()
+	env["MEM1_PROVIDER_SESSION_ID"] = "  mem1-eval-2026-12-14  "
+	cfg, err := LoadFromLookup(ModeEval, envLookup(env))
+	if err != nil {
+		t.Fatalf("LoadFromLookup(ModeEval) failed: %v", err)
+	}
+	if cfg.ProviderSessionID != "mem1-eval-2026-12-14" {
+		t.Fatalf("ProviderSessionID = %q, want %q", cfg.ProviderSessionID, "mem1-eval-2026-12-14")
+	}
+	if err := cfg.ValidateEvalLive(); err != nil {
+		t.Fatalf("ValidateEvalLive failed with MEM1_PROVIDER_SESSION_ID set: %v", err)
+	}
+}
+
+func TestLoadChatModeConfig(t *testing.T) {
+	// Absent MEM1_CHAT_MODE defaults to http and retains HTTP curator/eval validation.
+	httpCfg, err := LoadFromLookup(ModeServe, envLookup(baseValidServeEnv()))
+	if err != nil {
+		t.Fatalf("LoadFromLookup(ModeServe) failed: %v", err)
+	}
+	if httpCfg.ChatMode != ChatModeHTTP ||
+		httpCfg.ChatAgentProvider != DefaultChatAgentProvider ||
+		httpCfg.ChatAgentModel != DefaultChatAgentModel ||
+		httpCfg.ChatAgentTimeout != DefaultChatAgentTimeout {
+		t.Fatalf("unexpected default chat mode config: %+v", httpCfg)
+	}
+	if got := httpCfg.EffectiveCuratorTimeout(); got != httpCfg.CuratorTimeout {
+		t.Fatalf("EffectiveCuratorTimeout() = %s, want %s in http mode", got, httpCfg.CuratorTimeout)
+	}
+
+	// Explicit MEM1_CHAT_MODE=http behaves identically to absent.
+	explicitHTTPEnv := baseValidServeEnv()
+	explicitHTTPEnv["MEM1_CHAT_MODE"] = "http"
+	explicitHTTPCfg, err := LoadFromLookup(ModeServe, envLookup(explicitHTTPEnv))
+	if err != nil {
+		t.Fatalf("explicit MEM1_CHAT_MODE=http failed: %v", err)
+	}
+	if explicitHTTPCfg.ChatMode != ChatModeHTTP {
+		t.Fatalf("ChatMode = %q, want %q", explicitHTTPCfg.ChatMode, ChatModeHTTP)
+	}
+
+	// Agent mode works in serve and eval without HTTP curator/reader/judge or session ID,
+	// while still enforcing HTTP embedder validation.
+	agentServeEnv := map[string]string{
+		"MEM1_DATABASE_URL":   "postgres://mem1:mem1@127.0.0.1:5432/mem1",
+		"MEM1_ADMIN_TOKEN":    "admin-secret-token",
+		"MEM1_CHAT_MODE":      "agent",
+		"MEM1_EMBED_BASE_URL": "https://api.openai.com/v1",
+		"MEM1_EMBED_API_KEY":  "sk-embed-key",
+	}
+	agentServeCfg, err := LoadFromLookup(ModeServe, envLookup(agentServeEnv))
+	if err != nil {
+		t.Fatalf("MEM1_CHAT_MODE=agent serve failed: %v", err)
+	}
+	if agentServeCfg.ChatMode != ChatModeAgent ||
+		agentServeCfg.ChatAgentProvider != "antigravity" ||
+		agentServeCfg.ChatAgentModel != "gemini-4-hydrogen" ||
+		agentServeCfg.ChatAgentTimeout != 120*time.Second {
+		t.Fatalf("unexpected agent defaults: %+v", agentServeCfg)
+	}
+
+	agentEvalEnv := map[string]string{
+		"MEM1_DATABASE_URL":        "postgres://mem1:mem1@127.0.0.1:5432/mem1",
+		"MEM1_CHAT_MODE":           "agent",
+		"MEM1_CHAT_AGENT_PROVIDER": "antigravity",
+		"MEM1_CHAT_AGENT_MODEL":    "gemini-4-neon",
+		"MEM1_CHAT_AGENT_TIMEOUT":  "45s",
+		"MEM1_EMBED_BASE_URL":      "https://api.openai.com/v1",
+		"MEM1_EMBED_API_KEY":       "sk-embed-key",
+	}
+	agentEvalCfg, err := LoadFromLookup(ModeEval, envLookup(agentEvalEnv))
+	if err != nil {
+		t.Fatalf("MEM1_CHAT_MODE=agent eval failed: %v", err)
+	}
+	if agentEvalCfg.ChatAgentModel != "gemini-4-neon" || agentEvalCfg.ChatAgentTimeout != 45*time.Second {
+		t.Fatalf("unexpected custom agent fields: %+v", agentEvalCfg)
+	}
+	if got := agentEvalCfg.EffectiveCuratorTimeout(); got != 45*time.Second {
+		t.Fatalf("EffectiveCuratorTimeout() = %s, want 45s in agent mode", got)
+	}
+	if err := agentEvalCfg.ValidateEvalLive(); err != nil {
+		t.Fatalf("ValidateEvalLive failed in agent mode without HTTP reader/judge: %v", err)
+	}
+
+	// Agent mode still requires HTTP embedder credentials.
+	missingEmbedEnv := map[string]string{
+		"MEM1_DATABASE_URL": "postgres://mem1:mem1@127.0.0.1:5432/mem1",
+		"MEM1_CHAT_MODE":    "agent",
+	}
+	if _, err := LoadFromLookup(ModeEval, envLookup(missingEmbedEnv)); err == nil || !strings.Contains(err.Error(), "MEM1_EMBED_BASE_URL") {
+		t.Fatalf("expected MEM1_EMBED_BASE_URL error in agent mode, got %v", err)
+	}
+
+	// Garbage MEM1_CHAT_MODE values fail validation.
+	for _, badMode := range []string{"garbage", "AGENT", "paseo"} {
+		badEnv := baseValidServeEnv()
+		badEnv["MEM1_CHAT_MODE"] = badMode
+		if _, err := LoadFromLookup(ModeServe, envLookup(badEnv)); err == nil || !strings.Contains(err.Error(), "MEM1_CHAT_MODE") {
+			t.Fatalf("expected MEM1_CHAT_MODE error for %q, got %v", badMode, err)
+		}
+	}
+
+	// Invalid or non-positive MEM1_CHAT_AGENT_TIMEOUT values fail validation.
+	for _, badTimeout := range []string{"soon", "0s", "-5s"} {
+		badEnv := baseValidServeEnv()
+		badEnv["MEM1_CHAT_MODE"] = "agent"
+		badEnv["MEM1_CHAT_AGENT_TIMEOUT"] = badTimeout
+		if _, err := LoadFromLookup(ModeServe, envLookup(badEnv)); err == nil || !strings.Contains(err.Error(), "MEM1_CHAT_AGENT_TIMEOUT") {
+			t.Fatalf("expected MEM1_CHAT_AGENT_TIMEOUT error for %q, got %v", badTimeout, err)
+		}
+	}
+}

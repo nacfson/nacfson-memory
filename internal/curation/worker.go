@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -21,11 +22,12 @@ import (
 )
 
 const (
-	maxClaimItems          = 32
-	maxClaimBytes          = 32768
-	maxCandidateMemories   = 10
-	defaultHistoryRetainN  = 20
-	provisionalReplayLimit = 10
+	maxClaimItems                 = 32
+	maxClaimBytes                 = 32768
+	maxCandidateMemories          = 10
+	maxCandidateLexicalQueryBytes = 512
+	defaultHistoryRetainN         = 20
+	provisionalReplayLimit        = 10
 )
 
 // WorkerDeps groups dependencies shared across River background curation workers.
@@ -268,23 +270,33 @@ func (w *CurateWorkspaceWorker) loadCandidatesTx(ctx context.Context, tx pgx.Tx,
 		}
 	}
 
-	var qBuilder strings.Builder
-	for i, it := range items {
-		if i > 0 {
-			qBuilder.WriteByte(' ')
-		}
-		qBuilder.WriteString(it.Content)
-		if qBuilder.Len() >= 512 {
-			break
-		}
+	lexQuery := buildCandidateLexicalQuery(items, maxCandidateLexicalQueryBytes)
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin lexical candidate savepoint: %w", err)
 	}
-	lhits, err := w.deps.Lexical.Search(ctx, tx, search.SearchParams{
+	lhits, lexErr := w.deps.Lexical.Search(ctx, sp, search.SearchParams{
 		WorkspaceID:    wsID,
 		InheritGeneral: storage.InheritNone,
-		Query:          qBuilder.String(),
+		Query:          lexQuery,
 		Limit:          maxCandidateMemories,
 	})
-	if err == nil {
+	if lexErr != nil {
+		rbErr := sp.Rollback(ctx)
+		if ctx.Err() != nil {
+			return nil, nil, lexErr
+		}
+		if rbErr != nil {
+			return nil, nil, fmt.Errorf("rollback lexical candidate savepoint after %v: %w", lexErr, rbErr)
+		}
+		w.deps.Logger.Warn("lexical candidate search failed; continuing without lexical candidates",
+			"workspace_id", wsID,
+			"err", lexErr,
+		)
+	} else {
+		if err := sp.Commit(ctx); err != nil {
+			return nil, nil, fmt.Errorf("release lexical candidate savepoint: %w", err)
+		}
 		for _, h := range lhits {
 			addMem(h.Memory)
 		}
@@ -357,6 +369,102 @@ func (w *CurateWorkspaceWorker) loadCandidatesTx(ctx context.Context, tx pgx.Tx,
 		byID[cv.MemoryID] = cv
 	}
 	return candidates, byID, nil
+}
+
+// buildCandidateLexicalQuery builds the lexical candidate-lookup query for a claimed
+// inbox batch without exceeding maxBytes. Batches whose space-joined content fits
+// within maxBytes are returned byte-for-byte identically to a plain space join.
+// Longer turns are clamped at a UTF-8 and word boundary so neither the builder nor
+// PostgreSQL full-text search receives an unbounded turn.
+func buildCandidateLexicalQuery(items []storage.InboxItem, maxBytes int) string {
+	if maxBytes <= 0 || len(items) == 0 {
+		return ""
+	}
+
+	var qBuilder strings.Builder
+	for i, it := range items {
+		rem := maxBytes - qBuilder.Len()
+		if rem <= 0 {
+			break
+		}
+
+		needSep := i > 0
+		avail := rem
+		if needSep {
+			avail--
+		}
+		if avail < 0 {
+			break
+		}
+
+		if len(it.Content) <= avail {
+			if needSep {
+				qBuilder.WriteByte(' ')
+			}
+			qBuilder.WriteString(it.Content)
+			if qBuilder.Len() >= maxBytes {
+				break
+			}
+			continue
+		}
+
+		// Turn exceeds remaining budget: clamp at a UTF-8 + word boundary.
+		// Allow a UTF-8-safe hard cut only when the builder is still empty so a
+		// single unbroken token > maxBytes still produces a bounded query.
+		piece := clampQueryWordBoundary(it.Content, avail, qBuilder.Len() == 0)
+		if piece != "" {
+			if needSep {
+				qBuilder.WriteByte(' ')
+			}
+			qBuilder.WriteString(piece)
+		}
+		break
+	}
+
+	// Defence in depth: guarantee the final query never exceeds maxBytes.
+	return clampQueryWordBoundary(qBuilder.String(), maxBytes, true)
+}
+
+// clampQueryWordBoundary returns a prefix of s of at most maxBytes bytes, ending on
+// a valid UTF-8 boundary and avoiding splitting a word mid-token. When no whitespace
+// boundary exists within maxBytes, it returns the UTF-8-safe prefix if allowHardCut
+// is true, or "" otherwise.
+func clampQueryWordBoundary(s string, maxBytes int, allowHardCut bool) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	if cut == 0 {
+		return ""
+	}
+
+	nextRune, _ := utf8.DecodeRuneInString(s[cut:])
+	if unicode.IsSpace(nextRune) {
+		return strings.TrimRightFunc(s[:cut], unicode.IsSpace)
+	}
+
+	if idx := strings.LastIndexFunc(s[:cut], unicode.IsSpace); idx >= 0 {
+		trimmed := strings.TrimRightFunc(s[:idx], unicode.IsSpace)
+		if trimmed != "" {
+			return trimmed
+		}
+		if allowHardCut {
+			return strings.TrimSpace(s[:cut])
+		}
+		return ""
+	}
+
+	if allowHardCut {
+		return s[:cut]
+	}
+	return ""
 }
 
 func loadActiveWorkspaceEdgesTx(ctx context.Context, db storage.DBTX, wsID string) (map[uuid.UUID][]uuid.UUID, error) {

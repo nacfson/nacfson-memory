@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -11,12 +12,17 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/pkoukk/tiktoken-go"
 	tiktoken_loader "github.com/pkoukk/tiktoken-go-loader"
 
 	"github.com/nacfson/nacfson-memory/internal/graph"
+	"github.com/nacfson/nacfson-memory/internal/search"
 	"github.com/nacfson/nacfson-memory/internal/storage"
 )
 
@@ -656,5 +662,507 @@ func TestCountTokensMatchesTiktokenExact(t *testing.T) {
 		if !did || CountTokens(trunc) > tc.maxTokens || CountTokens(trunc) != len(enc.EncodeOrdinary(trunc)) {
 			t.Fatalf("TruncateTokens(%d) invalid: did=%v got=%d enc=%d", tc.maxTokens, did, CountTokens(trunc), len(enc.EncodeOrdinary(trunc)))
 		}
+	}
+}
+
+func TestBuildCandidateLexicalQuery(t *testing.T) {
+	t.Parallel()
+
+	if got := buildCandidateLexicalQuery(nil, maxCandidateLexicalQueryBytes); got != "" {
+		t.Fatalf("empty batch: got %q, want empty", got)
+	}
+	if got := buildCandidateLexicalQuery([]storage.InboxItem{{Content: "hello"}}, 0); got != "" {
+		t.Fatalf("zero budget: got %q, want empty", got)
+	}
+
+	// Short single-turn and multi-turn batches (<= 512 bytes) remain byte-identical.
+	shortBatch := []storage.InboxItem{
+		{Content: "topic:db PostgreSQL 17 & pgvector"},
+		{Content: "line one\nline two — naïve café"},
+	}
+	wantShort := shortBatch[0].Content + " " + shortBatch[1].Content
+	if len(wantShort) > maxCandidateLexicalQueryBytes {
+		t.Fatalf("test setup exceeded budget: %d", len(wantShort))
+	}
+	if got := buildCandidateLexicalQuery(shortBatch, maxCandidateLexicalQueryBytes); got != wantShort {
+		t.Fatalf("short batch changed:\n got: %q\nwant: %q", got, wantShort)
+	}
+
+	// Exact 512-byte single turn and exact 512-byte multi-turn boundary.
+	exact512 := strings.Repeat("a", maxCandidateLexicalQueryBytes)
+	if got := buildCandidateLexicalQuery([]storage.InboxItem{
+		{Content: exact512},
+		{Content: "ignored second turn"},
+	}, maxCandidateLexicalQueryBytes); got != exact512 {
+		t.Fatalf("exact 512 turn mismatch: len=%d want=%d", len(got), len(exact512))
+	}
+
+	exactMulti := []storage.InboxItem{
+		{Content: strings.Repeat("b", 255)},
+		{Content: strings.Repeat("c", 256)},
+		{Content: "ignored third"},
+	}
+	wantMulti512 := exactMulti[0].Content + " " + exactMulti[1].Content
+	if len(wantMulti512) != maxCandidateLexicalQueryBytes {
+		t.Fatalf("test setup length=%d want=%d", len(wantMulti512), maxCandidateLexicalQueryBytes)
+	}
+	if got := buildCandidateLexicalQuery(exactMulti, maxCandidateLexicalQueryBytes); got != wantMulti512 {
+		t.Fatalf("exact 512 multi-turn mismatch: got len=%d want=%d", len(got), len(wantMulti512))
+	}
+
+	// Oversized single turn (> 4,549 chars) with a 47-hyphen divider past byte 512.
+	prefix := strings.Repeat("financial management decision making assignment ", 10) // 480 bytes
+	boundaryWord := "capitalbudgetingmetricsandprojections"                          // 37 bytes -> crosses byte 512
+	if len(prefix) >= maxCandidateLexicalQueryBytes || len(prefix)+1+len(boundaryWord) <= maxCandidateLexicalQueryBytes {
+		t.Fatalf("test setup boundary check failed: prefix=%d combined=%d", len(prefix), len(prefix)+1+len(boundaryWord))
+	}
+	divider := strings.Repeat("-", 47)
+	oversized := prefix + " " + boundaryWord + "\n" + divider + "\n" + strings.Repeat("trailing context detail ", 200)
+	if len(oversized) <= 4549 {
+		t.Fatalf("expected oversized turn > 4549 bytes, got %d", len(oversized))
+	}
+	gotOversized := buildCandidateLexicalQuery([]storage.InboxItem{{Content: oversized}}, maxCandidateLexicalQueryBytes)
+	if len(gotOversized) > maxCandidateLexicalQueryBytes || !utf8.ValidString(gotOversized) {
+		t.Fatalf("oversized query invalid: len=%d validUTF8=%v", len(gotOversized), utf8.ValidString(gotOversized))
+	}
+	if strings.Contains(gotOversized, "capitalbudgeting") {
+		t.Fatalf("expected word crossing byte 512 not to be split mid-token, got tail %q", gotOversized[len(gotOversized)-40:])
+	}
+	if strings.Contains(gotOversized, "---") {
+		t.Fatalf("expected hyphen divider past byte 512 to be excluded")
+	}
+
+	// Multi-turn accumulation: Turn 0 fits, Turn 1 clamped at word boundary, Turn 2 skipped.
+	turn0 := strings.Repeat("alpha beta ", 27) + "end" // 300 bytes
+	turn1 := strings.Repeat("gamma delta ", 20)        // 240 bytes -> remaining budget after space is 211
+	gotAccum := buildCandidateLexicalQuery([]storage.InboxItem{
+		{Content: turn0},
+		{Content: turn1},
+		{Content: "turn2 never included"},
+	}, maxCandidateLexicalQueryBytes)
+	if len(gotAccum) > maxCandidateLexicalQueryBytes {
+		t.Fatalf("accumulated query exceeded %d bytes: %d", maxCandidateLexicalQueryBytes, len(gotAccum))
+	}
+	if !strings.HasPrefix(gotAccum, turn0+" ") {
+		t.Fatalf("expected turn0 preserved verbatim, got %q", gotAccum)
+	}
+	if strings.Contains(gotAccum, "turn2") {
+		t.Fatalf("expected turn2 excluded, got %q", gotAccum)
+	}
+	if strings.HasSuffix(gotAccum, "gam") || strings.HasSuffix(gotAccum, "del") || strings.HasSuffix(gotAccum, " ") {
+		t.Fatalf("expected word-boundary clamp without partial token or trailing space, got %q", gotAccum[len(gotAccum)-20:])
+	}
+
+	// Multi-turn where remaining budget after Turn 0 cannot fit Turn 1's first token: no dangling space.
+	turn505 := strings.Repeat("x", 505)
+	if got := buildCandidateLexicalQuery([]storage.InboxItem{
+		{Content: turn505},
+		{Content: "superlongtoken next"},
+	}, maxCandidateLexicalQueryBytes); got != turn505 {
+		t.Fatalf("expected turn505 untouched without dangling space, got len=%d %q", len(got), got)
+	}
+
+	// Turn 0 at 511 bytes + non-empty Turn 1 -> stays 511 bytes; + empty Turn 1 -> exact 512 bytes.
+	turn511 := strings.Repeat("y", 511)
+	if got := buildCandidateLexicalQuery([]storage.InboxItem{
+		{Content: turn511},
+		{Content: "hello"},
+	}, maxCandidateLexicalQueryBytes); got != turn511 {
+		t.Fatalf("511 + hello: got len=%d want 511", len(got))
+	}
+	if got := buildCandidateLexicalQuery([]storage.InboxItem{
+		{Content: turn511},
+		{Content: ""},
+	}, maxCandidateLexicalQueryBytes); got != turn511+" " {
+		t.Fatalf("511 + empty: got len=%d want 512", len(got))
+	}
+
+	// Single unbroken token > 512 bytes (ASCII, 3-byte Hangul, 4-byte emoji) stays valid UTF-8 and <= 512.
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"ascii", strings.Repeat("z", 700)},
+		{"hangul_3byte", strings.Repeat("가", 200)},
+		{"emoji_4byte", strings.Repeat("🚀", 150)},
+		{"straddle_utf8", strings.Repeat("w ", 255) + "가나다"},
+	} {
+		got := buildCandidateLexicalQuery([]storage.InboxItem{{Content: tc.text}}, maxCandidateLexicalQueryBytes)
+		if got == "" || len(got) > maxCandidateLexicalQueryBytes || !utf8.ValidString(got) {
+			t.Fatalf("%s: invalid clamped output len=%d validUTF8=%v", tc.name, len(got), utf8.ValidString(got))
+		}
+	}
+}
+
+type fakeCandidateTx struct {
+	aborted              bool
+	savepointsStarted    int
+	savepointsCommitted  int
+	savepointsRolledBack int
+	capturedLexQueries   []string
+	failLexQuery         func(query string) error
+	lexHits              []search.LexicalHit
+	recentMemories       []storage.Memory
+}
+
+func (tx *fakeCandidateTx) Begin(context.Context) (pgx.Tx, error) {
+	if tx.aborted {
+		return nil, &pgconn.PgError{Code: "25P02", Message: "current transaction is aborted, commands ignored until end of transaction block"}
+	}
+	tx.savepointsStarted++
+	return &fakeCandidateSavepoint{parent: tx, parentAborted: tx.aborted}, nil
+}
+
+func (tx *fakeCandidateTx) Commit(context.Context) error   { return nil }
+func (tx *fakeCandidateTx) Rollback(context.Context) error { return nil }
+func (tx *fakeCandidateTx) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, nil
+}
+func (tx *fakeCandidateTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
+func (tx *fakeCandidateTx) LargeObjects() pgx.LargeObjects                         { return pgx.LargeObjects{} }
+func (tx *fakeCandidateTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
+	return nil, nil
+}
+func (tx *fakeCandidateTx) Conn() *pgx.Conn { return nil }
+
+func (tx *fakeCandidateTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	if tx.aborted {
+		return pgconn.CommandTag{}, &pgconn.PgError{Code: "25P02", Message: "current transaction is aborted, commands ignored until end of transaction block"}
+	}
+	return pgconn.CommandTag{}, nil
+}
+
+func (tx *fakeCandidateTx) QueryRow(context.Context, string, ...any) pgx.Row {
+	if tx.aborted {
+		return fakeCandidateRowErr{err: &pgconn.PgError{Code: "25P02", Message: "current transaction is aborted, commands ignored until end of transaction block"}}
+	}
+	return fakeCandidateRowErr{err: pgx.ErrNoRows}
+}
+
+func (tx *fakeCandidateTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if tx.aborted {
+		return nil, &pgconn.PgError{Code: "25P02", Message: "current transaction is aborted, commands ignored until end of transaction block"}
+	}
+	if strings.Contains(sql, "websearch_to_tsquery") || strings.Contains(sql, "plainto_tsquery") {
+		q, _ := args[1].(string)
+		tx.capturedLexQueries = append(tx.capturedLexQueries, q)
+		if tx.failLexQuery != nil {
+			if err := tx.failLexQuery(q); err != nil {
+				tx.aborted = true
+				return nil, err
+			}
+		}
+		return &fakeCandidateRows{kind: "lexical", lexHits: tx.lexHits, idx: -1}, nil
+	}
+	if strings.Contains(sql, "FROM memory_manifest") {
+		if strings.Contains(sql, "ts_rank_cd") {
+			tx.capturedLexQueries = append(tx.capturedLexQueries, "")
+			return &fakeCandidateRows{kind: "lexical", lexHits: tx.lexHits, idx: -1}, nil
+		}
+		return &fakeCandidateRows{kind: "recent", memories: tx.recentMemories, idx: -1}, nil
+	}
+	if strings.Contains(sql, "FROM memory_edges") {
+		return &fakeCandidateRows{kind: "edges", idx: -1}, nil
+	}
+	return nil, fmt.Errorf("unexpected query in fakeCandidateTx: %s", sql)
+}
+
+type fakeCandidateSavepoint struct {
+	parent        *fakeCandidateTx
+	parentAborted bool
+	closed        bool
+}
+
+func (sp *fakeCandidateSavepoint) Begin(context.Context) (pgx.Tx, error) {
+	return sp.parent.Begin(context.Background())
+}
+
+func (sp *fakeCandidateSavepoint) Commit(context.Context) error {
+	if sp.closed {
+		return pgx.ErrTxClosed
+	}
+	if sp.parent.aborted {
+		return &pgconn.PgError{Code: "25P02", Message: "current transaction is aborted, commands ignored until end of transaction block"}
+	}
+	sp.closed = true
+	sp.parent.savepointsCommitted++
+	return nil
+}
+
+func (sp *fakeCandidateSavepoint) Rollback(context.Context) error {
+	if sp.closed {
+		return pgx.ErrTxClosed
+	}
+	sp.closed = true
+	sp.parent.aborted = sp.parentAborted
+	sp.parent.savepointsRolledBack++
+	return nil
+}
+
+func (sp *fakeCandidateSavepoint) CopyFrom(ctx context.Context, table pgx.Identifier, cols []string, src pgx.CopyFromSource) (int64, error) {
+	return sp.parent.CopyFrom(ctx, table, cols, src)
+}
+func (sp *fakeCandidateSavepoint) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	return sp.parent.SendBatch(ctx, b)
+}
+func (sp *fakeCandidateSavepoint) LargeObjects() pgx.LargeObjects { return sp.parent.LargeObjects() }
+func (sp *fakeCandidateSavepoint) Prepare(ctx context.Context, name, sql string) (*pgconn.StatementDescription, error) {
+	return sp.parent.Prepare(ctx, name, sql)
+}
+func (sp *fakeCandidateSavepoint) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return sp.parent.Exec(ctx, sql, args...)
+}
+func (sp *fakeCandidateSavepoint) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return sp.parent.Query(ctx, sql, args...)
+}
+func (sp *fakeCandidateSavepoint) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return sp.parent.QueryRow(ctx, sql, args...)
+}
+func (sp *fakeCandidateSavepoint) Conn() *pgx.Conn { return nil }
+
+type fakeCandidateRowErr struct{ err error }
+
+func (r fakeCandidateRowErr) Scan(...any) error { return r.err }
+
+type fakeCandidateRows struct {
+	kind     string
+	lexHits  []search.LexicalHit
+	memories []storage.Memory
+	idx      int
+}
+
+func (r *fakeCandidateRows) Close()                                       {}
+func (r *fakeCandidateRows) Err() error                                   { return nil }
+func (r *fakeCandidateRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *fakeCandidateRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakeCandidateRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakeCandidateRows) RawValues() [][]byte                          { return nil }
+func (r *fakeCandidateRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeCandidateRows) TypeMap() *pgtype.Map                         { return nil }
+
+func (r *fakeCandidateRows) Next() bool {
+	r.idx++
+	switch r.kind {
+	case "lexical":
+		return r.idx < len(r.lexHits)
+	case "recent":
+		return r.idx < len(r.memories)
+	default:
+		return false
+	}
+}
+
+func (r *fakeCandidateRows) Scan(dest ...any) error {
+	switch r.kind {
+	case "lexical":
+		h := r.lexHits[r.idx]
+		*(dest[0].(*uuid.UUID)) = h.Memory.MemoryID
+		*(dest[1].(*string)) = h.Memory.WorkspaceID
+		*(dest[2].(*string)) = h.Memory.Durability
+		*(dest[3].(*string)) = h.Memory.TopicKey
+		*(dest[4].(*string)) = h.Memory.Status
+		*(dest[5].(*string)) = h.Memory.CurationState
+		*(dest[6].(*int)) = h.Memory.CurrentVersion
+		*(dest[7].(*string)) = h.Memory.SummaryStub
+		*(dest[8].(*string)) = h.Memory.Body
+		*(dest[9].(*int)) = h.Memory.TokenCount
+		*(dest[10].(*string)) = h.Memory.EmbeddingSpaceID
+		*(dest[11].(**uuid.UUID)) = h.Memory.SupersedesMemoryID
+		*(dest[12].(**uuid.UUID)) = h.Memory.SupersededByMemoryID
+		*(dest[13].(*int)) = h.Memory.LastRevertedVersion
+		*(dest[14].(*bool)) = h.Memory.PremiseDrifted
+		*(dest[15].(*time.Time)) = h.Memory.CreatedAt
+		*(dest[16].(*time.Time)) = h.Memory.UpdatedAt
+		*(dest[17].(*float64)) = h.TSRank
+		*(dest[18].(*float64)) = h.TrgmSim
+		*(dest[19].(*float64)) = h.Score
+		return nil
+	case "recent":
+		m := r.memories[r.idx]
+		*(dest[0].(*uuid.UUID)) = m.MemoryID
+		*(dest[1].(*string)) = m.WorkspaceID
+		*(dest[2].(*string)) = m.Durability
+		*(dest[3].(*string)) = m.TopicKey
+		*(dest[4].(*string)) = m.Status
+		*(dest[5].(*string)) = m.CurationState
+		*(dest[6].(*int)) = m.CurrentVersion
+		*(dest[7].(*string)) = m.SummaryStub
+		*(dest[8].(*string)) = m.Body
+		*(dest[9].(*int)) = m.TokenCount
+		*(dest[10].(*string)) = m.EmbeddingSpaceID
+		*(dest[11].(**uuid.UUID)) = m.SupersedesMemoryID
+		*(dest[12].(**uuid.UUID)) = m.SupersededByMemoryID
+		*(dest[13].(*int)) = m.LastRevertedVersion
+		*(dest[14].(*time.Time)) = m.CreatedAt
+		*(dest[15].(*time.Time)) = m.UpdatedAt
+		return nil
+	default:
+		return nil
+	}
+}
+
+func TestLoadCandidatesTxOversizedTurnNo25P02(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	lexID := uuid.New()
+	recentID := uuid.New()
+
+	longTurn := strings.Repeat("Financial Management assignment reflection notes ", 12) + // 564 bytes
+		"\n" + strings.Repeat("-", 47) + "\n" +
+		strings.Repeat("Corporate valuation capital budgeting curriculum detail ", 80)
+	if len(longTurn) <= 4549 {
+		t.Fatalf("expected test turn > 4549 bytes, got %d", len(longTurn))
+	}
+
+	ftx := &fakeCandidateTx{
+		failLexQuery: func(q string) error {
+			if len(q) > maxCandidateLexicalQueryBytes || strings.Contains(q, strings.Repeat("-", 32)) {
+				return &pgconn.PgError{Code: "54000", Message: "tsquery is too complex"}
+			}
+			return nil
+		},
+		lexHits: []search.LexicalHit{{
+			Memory: storage.Memory{
+				MemoryID: lexID, WorkspaceID: "ws", Durability: storage.DurabilityDurable,
+				TopicKey: "fin-lex", Status: storage.StatusActive, CurationState: storage.CurationCuratorVerified,
+				CurrentVersion: 1, SummaryStub: "Lex match", Body: "Lex body",
+			},
+			Score: 0.9,
+		}},
+		recentMemories: []storage.Memory{{
+			MemoryID: recentID, WorkspaceID: "ws", Durability: storage.DurabilityDurable,
+			TopicKey: "fin-recent", Status: storage.StatusActive, CurationState: storage.CurationCuratorVerified,
+			CurrentVersion: 1, SummaryStub: "Recent match", Body: "Recent body",
+		}},
+	}
+
+	w := NewCurateWorkspaceWorker(WorkerDeps{})
+	cands, byID, err := w.loadCandidatesTx(ctx, ftx, "ws", []storage.InboxItem{{InboxID: uuid.New(), Content: longTurn}}, nil)
+	if err != nil {
+		t.Fatalf("loadCandidatesTx returned unexpected error: %v", err)
+	}
+	if ftx.aborted {
+		t.Fatalf("outer tx ended in aborted state")
+	}
+	if ftx.savepointsStarted != 1 || ftx.savepointsCommitted != 1 || ftx.savepointsRolledBack != 0 {
+		t.Fatalf("unexpected savepoint counters: started=%d committed=%d rolledBack=%d", ftx.savepointsStarted, ftx.savepointsCommitted, ftx.savepointsRolledBack)
+	}
+	if len(ftx.capturedLexQueries) == 0 {
+		t.Fatalf("expected lexical query to be executed")
+	}
+	for _, q := range ftx.capturedLexQueries {
+		if len(q) > maxCandidateLexicalQueryBytes {
+			t.Fatalf("captured lexical query exceeded %d bytes: %d", maxCandidateLexicalQueryBytes, len(q))
+		}
+	}
+	if len(cands) != 2 || byID[lexID].TopicKey != "fin-lex" || byID[recentID].TopicKey != "fin-recent" {
+		t.Fatalf("unexpected candidates: %+v", cands)
+	}
+	if _, err := loadActiveWorkspaceEdgesTx(ctx, ftx, "ws"); err != nil {
+		t.Fatalf("follow-up loadActiveWorkspaceEdgesTx failed with %v", err)
+	}
+}
+
+func TestLoadCandidatesTxSavepointIsolatesLexicalFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("short hyphen rule recovers via savepoint", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		recentID := uuid.New()
+		shortAdversarial := "header\n" + strings.Repeat("-", 47) + "\nfooter"
+		if len(shortAdversarial) > maxCandidateLexicalQueryBytes {
+			t.Fatalf("expected short turn <= %d bytes", maxCandidateLexicalQueryBytes)
+		}
+
+		ftx := &fakeCandidateTx{
+			failLexQuery: func(q string) error {
+				if strings.Contains(q, strings.Repeat("-", 32)) {
+					return &pgconn.PgError{Code: "54000", Message: "tsquery is too complex"}
+				}
+				return nil
+			},
+			recentMemories: []storage.Memory{{
+				MemoryID: recentID, WorkspaceID: "ws", Durability: storage.DurabilityDurable,
+				TopicKey: "fallback-recent", Status: storage.StatusActive, CurationState: storage.CurationCuratorVerified,
+				CurrentVersion: 1, SummaryStub: "Fallback recent", Body: "Recent body",
+			}},
+		}
+
+		w := NewCurateWorkspaceWorker(WorkerDeps{})
+		cands, byID, err := w.loadCandidatesTx(ctx, ftx, "ws", []storage.InboxItem{{InboxID: uuid.New(), Content: shortAdversarial}}, nil)
+		if err != nil {
+			t.Fatalf("expected lexical 54000 inside savepoint to recover cleanly, got err=%v", err)
+		}
+		if ftx.aborted {
+			t.Fatalf("outer tx should not remain aborted after savepoint rollback")
+		}
+		if ftx.savepointsStarted != 1 || ftx.savepointsCommitted != 0 || ftx.savepointsRolledBack != 1 {
+			t.Fatalf("unexpected savepoint counters: started=%d committed=%d rolledBack=%d", ftx.savepointsStarted, ftx.savepointsCommitted, ftx.savepointsRolledBack)
+		}
+		if len(cands) != 1 || byID[recentID].TopicKey != "fallback-recent" {
+			t.Fatalf("expected recent fallback candidate after lexical savepoint rollback, got %+v", cands)
+		}
+		if _, err := loadActiveWorkspaceEdgesTx(ctx, ftx, "ws"); err != nil {
+			t.Fatalf("follow-up loadActiveWorkspaceEdgesTx failed with %v", err)
+		}
+	})
+
+	t.Run("context cancellation surfaces error", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		ftx := &fakeCandidateTx{
+			failLexQuery: func(string) error {
+				cancel()
+				return context.Canceled
+			},
+		}
+
+		w := NewCurateWorkspaceWorker(WorkerDeps{})
+		if _, _, err := w.loadCandidatesTx(ctx, ftx, "ws", []storage.InboxItem{{InboxID: uuid.New(), Content: "normal note"}}, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled to surface, got %v", err)
+		}
+	})
+}
+
+func TestLoadCandidatesTxShortBatchUnchanged(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	lexID := uuid.New()
+	recentID := uuid.New()
+	items := []storage.InboxItem{
+		{InboxID: uuid.New(), Content: "topic:db Primary engine PostgreSQL 17"},
+		{InboxID: uuid.New(), Content: "Use halfvec(1536) HNSW index"},
+	}
+	wantQuery := items[0].Content + " " + items[1].Content
+
+	ftx := &fakeCandidateTx{
+		lexHits: []search.LexicalHit{{
+			Memory: storage.Memory{
+				MemoryID: lexID, WorkspaceID: "ws", Durability: storage.DurabilityDurable,
+				TopicKey: "primary-db", Status: storage.StatusActive, CurationState: storage.CurationCuratorVerified,
+				CurrentVersion: 1, SummaryStub: "PG 17", Body: "PostgreSQL 17",
+			},
+			Score: 0.95,
+		}},
+		recentMemories: []storage.Memory{{
+			MemoryID: recentID, WorkspaceID: "ws", Durability: storage.DurabilityDurable,
+			TopicKey: "other-note", Status: storage.StatusActive, CurationState: storage.CurationCuratorVerified,
+			CurrentVersion: 1, SummaryStub: "Other", Body: "Other body",
+		}},
+	}
+
+	w := NewCurateWorkspaceWorker(WorkerDeps{})
+	cands, _, err := w.loadCandidatesTx(ctx, ftx, "ws", items, nil)
+	if err != nil {
+		t.Fatalf("loadCandidatesTx short batch failed: %v", err)
+	}
+	if len(ftx.capturedLexQueries) == 0 || ftx.capturedLexQueries[0] != wantQuery {
+		t.Fatalf("short batch query altered: got %v want %q", ftx.capturedLexQueries, wantQuery)
+	}
+	if len(cands) != 2 || cands[0].MemoryID != lexID || cands[1].MemoryID != recentID {
+		t.Fatalf("unexpected candidate order: %+v", cands)
 	}
 }

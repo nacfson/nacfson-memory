@@ -779,16 +779,37 @@ func buildEmbedder(cfg config.Config) (embedding.Embedder, error) {
 	})
 }
 
+func buildAgentTurn(cfg config.Config) (curation.AgentTurnFunc, error) {
+	return curation.NewPaseoAgentTurn(curation.PaseoAgentConfig{
+		Provider: cfg.ChatAgentProvider,
+		Model:    cfg.ChatAgentModel,
+		Timeout:  cfg.ChatAgentTimeout,
+	})
+}
+
 func buildCurator(cfg config.Config) (curation.Curator, error) {
 	if cfg.CuratorProvider == config.ProviderMock {
 		return curation.NewMockCurator(), nil
 	}
+	if cfg.ChatMode == config.ChatModeAgent {
+		turnFn, err := buildAgentTurn(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return curation.NewAgentCurator(curation.AgentCuratorConfig{
+			Turn:         turnFn,
+			ProviderName: "agent:" + cfg.ChatAgentProvider,
+			Model:        cfg.ChatAgentModel,
+			Timeout:      cfg.ChatAgentTimeout,
+		})
+	}
 	return curation.NewOpenAICurator(curation.OpenAICuratorConfig{
-		BaseURL:      cfg.CuratorBaseURL,
-		APIKey:       cfg.CuratorAPIKey,
-		Model:        cfg.CuratorModel,
-		ProviderName: cfg.CuratorProvider,
-		Timeout:      cfg.CuratorTimeout,
+		BaseURL:           cfg.CuratorBaseURL,
+		APIKey:            cfg.CuratorAPIKey,
+		Model:             cfg.CuratorModel,
+		ProviderName:      cfg.CuratorProvider,
+		ProviderSessionID: cfg.ProviderSessionID,
+		Timeout:           cfg.CuratorTimeout,
 	})
 }
 

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -169,5 +171,393 @@ func TestOpenAICuratorRepairedPlanCarriesCumulativeUsage(t *testing.T) {
 	want := CurateUsage{ProviderName: "deepseek", ModelName: "deepseek-chat", PromptTokens: 1312, CompletionTokens: 183, APICalls: 2}
 	if plan.CurateUsage != want {
 		t.Fatalf("repaired plan usage = %+v, want %+v", plan.CurateUsage, want)
+	}
+}
+
+func TestOpenAICuratorProviderSessionHeader(t *testing.T) {
+	cases := []struct {
+		name      string
+		sessionID string
+		wantSet   bool
+		wantVal   string
+	}{
+		{name: "empty omitted", sessionID: "", wantSet: false},
+		{name: "whitespace omitted", sessionID: "   \t ", wantSet: false},
+		{name: "configured trimmed header", sessionID: "  mem1-eval-2026-12-14  ", wantSet: true, wantVal: "mem1-eval-2026-12-14"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPresent bool
+			var gotVal string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				vals, ok := r.Header[http.CanonicalHeaderKey("x-opencode-session")]
+				gotPresent = ok
+				if len(vals) > 0 {
+					gotVal = vals[0]
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": validNoopPlan}}},
+					"usage":   map[string]int{"prompt_tokens": 10, "completion_tokens": 5},
+				})
+			}))
+			defer srv.Close()
+
+			cur, err := NewOpenAICurator(OpenAICuratorConfig{
+				BaseURL:           srv.URL,
+				APIKey:            "sk-test",
+				Model:             "deepseek-v4-pro",
+				ProviderName:      "openai_compat",
+				ProviderSessionID: tc.sessionID,
+				Timeout:           3 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("NewOpenAICurator: %v", err)
+			}
+			if _, err := cur.CurateBatch(context.Background(), usageTestRequest()); err != nil {
+				t.Fatalf("CurateBatch: %v", err)
+			}
+			if gotPresent != tc.wantSet {
+				t.Fatalf("x-opencode-session present = %v, want %v", gotPresent, tc.wantSet)
+			}
+			if tc.wantSet && gotVal != tc.wantVal {
+				t.Fatalf("x-opencode-session = %q, want %q", gotVal, tc.wantVal)
+			}
+		})
+	}
+}
+
+func TestAgentCuratorStructuredJSONFromStubbedTurn(t *testing.T) {
+	req := usageTestRequest()
+	createPlan := `{"mutations":[{"inbox_ids":["I1"],"action":"create","category":"workflow_note","target_memory_id":null,"durability":"working","topic_key":"charge-bench","summary_stub":"Bench /v1/charge retries","body":"Add a benchmark for /v1/charge retries.","depends_on":[{"target_memory_id":"M1","expected_to_rev":2,"rationale":"extends billing api"}],"rationale":"working task"}]}`
+
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{name: "raw json", reply: createPlan},
+		{name: "fenced json", reply: "```json\n" + createPlan + "\n```"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedPrompt string
+			cur, err := NewAgentCurator(AgentCuratorConfig{
+				ProviderName: "agent:antigravity",
+				Model:        "gemini-4-hydrogen",
+				Timeout:      5 * time.Second,
+				Turn: func(_ context.Context, prompt string) (string, error) {
+					capturedPrompt = prompt
+					return tc.reply, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewAgentCurator: %v", err)
+			}
+
+			plan, err := cur.CurateBatch(context.Background(), req)
+			if err != nil {
+				t.Fatalf("CurateBatch: %v", err)
+			}
+			if !strings.Contains(capturedPrompt, "Do not use any tools") ||
+				!strings.Contains(capturedPrompt, "[SYSTEM]") ||
+				!strings.Contains(capturedPrompt, "[USER]") ||
+				!strings.Contains(capturedPrompt, "I1") {
+				t.Fatalf("unexpected rendered prompt:\n%s", capturedPrompt)
+			}
+			if len(plan.Mutations) != 1 || plan.Mutations[0].Action != ActionCreate || plan.Mutations[0].TopicKey != "charge-bench" {
+				t.Fatalf("unexpected mutations: %+v", plan.Mutations)
+			}
+			if plan.Mutations[0].InboxIDs[0] != req.InboxItems[0].InboxID {
+				t.Fatalf("resolved inbox ID = %s, want %s", plan.Mutations[0].InboxIDs[0], req.InboxItems[0].InboxID)
+			}
+			if len(plan.Mutations[0].DependsOn) != 1 || plan.Mutations[0].DependsOn[0].TargetMemoryID != req.Candidates[0].MemoryID {
+				t.Fatalf("resolved depends_on = %+v, want candidate %s", plan.Mutations[0].DependsOn, req.Candidates[0].MemoryID)
+			}
+			wantUsage := CurateUsage{ProviderName: "agent:antigravity", ModelName: "gemini-4-hydrogen", APICalls: 1}
+			if plan.CurateUsage != wantUsage {
+				t.Fatalf("usage = %+v, want %+v", plan.CurateUsage, wantUsage)
+			}
+		})
+	}
+}
+
+func TestAgentCuratorRepairAndMalformedOutput(t *testing.T) {
+	if _, err := NewAgentCurator(AgentCuratorConfig{Model: "gemini-4-hydrogen"}); err == nil {
+		t.Fatal("expected error for nil Turn")
+	}
+	if _, err := NewAgentCurator(AgentCuratorConfig{Turn: func(context.Context, string) (string, error) { return "", nil }}); err == nil {
+		t.Fatal("expected error for empty Model")
+	}
+
+	t.Run("repair succeeds on second turn", func(t *testing.T) {
+		var calls int
+		var repairPrompt string
+		cur, err := NewAgentCurator(AgentCuratorConfig{
+			ProviderName: "agent:antigravity",
+			Model:        "gemini-4-hydrogen",
+			Timeout:      5 * time.Second,
+			Turn: func(_ context.Context, prompt string) (string, error) {
+				calls++
+				if calls == 1 {
+					return booleanEdgePlan, nil
+				}
+				repairPrompt = prompt
+				return validNoopPlan, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentCurator: %v", err)
+		}
+		plan, err := cur.CurateBatch(context.Background(), usageTestRequest())
+		if err != nil {
+			t.Fatalf("CurateBatch repair: %v", err)
+		}
+		if calls != 2 || plan.APICalls != 2 || plan.PromptTokens != 0 || plan.CompletionTokens != 0 {
+			t.Fatalf("unexpected repair usage/calls: calls=%d usage=%+v", calls, plan.CurateUsage)
+		}
+		if !strings.Contains(repairPrompt, "[ASSISTANT]") || !strings.Contains(repairPrompt, "failed validation") {
+			t.Fatalf("repair prompt missing assistant failure context:\n%s", repairPrompt)
+		}
+	})
+
+	t.Run("malformed output returns ErrMalformedPlan without panic", func(t *testing.T) {
+		var calls int
+		cur, err := NewAgentCurator(AgentCuratorConfig{
+			ProviderName: "agent:antigravity",
+			Model:        "gemini-4-hydrogen",
+			Timeout:      5 * time.Second,
+			Turn: func(context.Context, string) (string, error) {
+				calls++
+				return "not json at all", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentCurator: %v", err)
+		}
+		_, err = cur.CurateBatch(context.Background(), usageTestRequest())
+		if err == nil {
+			t.Fatal("expected malformed output error")
+		}
+		if !errors.Is(err, ErrMalformedPlan) || !errors.Is(err, ErrPlanValidation) {
+			t.Fatalf("expected ErrMalformedPlan / ErrPlanValidation, got %v", err)
+		}
+		var usageErr *CurateUsageError
+		if !errors.As(err, &usageErr) || usageErr.Usage.APICalls != 2 || usageErr.Usage.PromptTokens != 0 || usageErr.Usage.CompletionTokens != 0 {
+			t.Fatalf("unexpected usage error: %+v", err)
+		}
+	})
+
+	t.Run("empty output returns ErrMalformedPlan", func(t *testing.T) {
+		cur, err := NewAgentCurator(AgentCuratorConfig{
+			ProviderName: "agent:antigravity",
+			Model:        "gemini-4-hydrogen",
+			Timeout:      5 * time.Second,
+			Turn:         func(context.Context, string) (string, error) { return "   \n\t ", nil },
+		})
+		if err != nil {
+			t.Fatalf("NewAgentCurator: %v", err)
+		}
+		_, err = cur.CurateBatch(context.Background(), usageTestRequest())
+		if !errors.Is(err, ErrMalformedPlan) {
+			t.Fatalf("expected ErrMalformedPlan on empty response, got %v", err)
+		}
+	})
+
+	t.Run("transport error is transient not ErrPlanValidation", func(t *testing.T) {
+		cur, err := NewAgentCurator(AgentCuratorConfig{
+			ProviderName: "agent:antigravity",
+			Model:        "gemini-4-hydrogen",
+			Timeout:      5 * time.Second,
+			Turn:         func(context.Context, string) (string, error) { return "", errors.New("paseo unreachable") },
+		})
+		if err != nil {
+			t.Fatalf("NewAgentCurator: %v", err)
+		}
+		_, err = cur.CurateBatch(context.Background(), usageTestRequest())
+		if err == nil || errors.Is(err, ErrPlanValidation) {
+			t.Fatalf("transport error must not match ErrPlanValidation, got %v", err)
+		}
+		var usageErr *CurateUsageError
+		if !errors.As(err, &usageErr) || usageErr.Usage.APICalls != 1 {
+			t.Fatalf("expected CurateUsageError with APICalls=1, got %T: %v", err, err)
+		}
+	})
+}
+
+func TestPaseoAgentTurnCommandContract(t *testing.T) {
+	if _, err := NewPaseoAgentTurn(PaseoAgentConfig{Model: "gemini-4-hydrogen"}); err == nil {
+		t.Fatal("expected error when provider is empty")
+	}
+	if _, err := NewPaseoAgentTurn(PaseoAgentConfig{Provider: "antigravity"}); err == nil {
+		t.Fatal("expected error when model is empty")
+	}
+
+	t.Run("happy path separates stderr, joins assistant chunks, and deletes ephemeral agent", func(t *testing.T) {
+		var calls [][]string
+		turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+			Provider: "antigravity",
+			Model:    "gemini-4-hydrogen",
+			Timeout:  1500 * time.Millisecond,
+		}, func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+			calls = append(calls, append([]string{name}, args...))
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
+				return []byte(`{"agentId":"agent-123","status":"completed","provider":"antigravity"}`), []byte("Using workspace wks_1\n"), nil
+			}
+			if len(args) >= 3 && args[0] == "--json" && args[1] == "agent" && args[2] == "logs" {
+				logs := `{"agentId":"agent-123","items":[` +
+					`{"type":"user_message","text":"prompt ignored"},` +
+					`{"type":"reasoning","text":"thinking ignored"},` +
+					`{"type":"tool_call","text":"tool ignored"},` +
+					`{"type":"assistant_message","text":"{\"ok\":","messageId":"step-1"},` +
+					`{"type":"assistant_message","text":"true}","messageId":"step-1"}` +
+					`]}`
+				return []byte(logs), nil, nil
+			}
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
+				return []byte(`{"deletedCount":1}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected command")
+		})
+		if err != nil {
+			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+		}
+
+		reply, err := turn(context.Background(), "-dash-prefixed prompt")
+		if err != nil {
+			t.Fatalf("turn: %v", err)
+		}
+		if reply != `{"ok":true}` {
+			t.Fatalf("reply = %q, want %q", reply, `{"ok":true}`)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("expected 3 CLI calls (run, logs, delete), got %d: %+v", len(calls), calls)
+		}
+		runArgs := calls[0]
+		wantRunPrefix := []string{"paseo", "agent", "run", "--title", "mem1-chat-turn", "--provider", "antigravity", "--model", "gemini-4-hydrogen", "--wait-timeout", "2s", "--json", "--", "-dash-prefixed prompt"}
+		if strings.Join(runArgs, "\x00") != strings.Join(wantRunPrefix, "\x00") {
+			t.Fatalf("run args = %q, want %q", runArgs, wantRunPrefix)
+		}
+		if strings.Join(calls[1], " ") != "paseo --json agent logs agent-123" {
+			t.Fatalf("logs args = %q", calls[1])
+		}
+		if strings.Join(calls[2], " ") != "paseo agent delete agent-123 --json" {
+			t.Fatalf("delete args = %q", calls[2])
+		}
+	})
+
+	t.Run("non-completed status deletes agent and surfaces error", func(t *testing.T) {
+		var deleted bool
+		turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+			Provider: "antigravity",
+			Model:    "gemini-4-hydrogen",
+			Timeout:  5 * time.Second,
+		}, func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
+				return []byte(`{"agentId":"agent-timeout","status":"timeout"}`), nil, nil
+			}
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
+				deleted = true
+				return []byte(`{"deletedCount":1}`), nil, nil
+			}
+			return nil, nil, errors.New("should not call logs on timeout")
+		})
+		if err != nil {
+			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+		}
+		if _, err := turn(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("expected timeout status error, got %v", err)
+		}
+		if !deleted {
+			t.Fatal("expected ephemeral agent deletion after non-completed status")
+		}
+	})
+
+	t.Run("missing assistant message surfaces error item and deletes agent", func(t *testing.T) {
+		var deleted bool
+		turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+			Provider: "antigravity",
+			Model:    "gemini-4-hydrogen",
+			Timeout:  5 * time.Second,
+		}, func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
+				return []byte(`{"agentId":"agent-err","status":"completed"}`), nil, nil
+			}
+			if len(args) >= 3 && args[0] == "--json" && args[1] == "agent" && args[2] == "logs" {
+				return []byte(`{"agentId":"agent-err","items":[{"type":"error","text":"rate limit"}]}`), nil, nil
+			}
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
+				deleted = true
+				return []byte(`{"deletedCount":1}`), nil, nil
+			}
+			return nil, nil, nil
+		})
+		if err != nil {
+			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+		}
+		if _, err := turn(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), "rate limit") {
+			t.Fatalf("expected error item message, got %v", err)
+		}
+		if !deleted {
+			t.Fatal("expected ephemeral agent deletion after logs error")
+		}
+	})
+}
+
+func TestAgentCuratorLiveSingleTurnProof(t *testing.T) {
+	if os.Getenv("MEM1_LIVE_AGENT_PROOF") != "1" {
+		t.Skip("set MEM1_LIVE_AGENT_PROOF=1 to run the single-turn live headless proof")
+	}
+
+	turn, err := NewPaseoAgentTurn(PaseoAgentConfig{
+		Provider: "antigravity",
+		Model:    "gemini-4-hydrogen",
+		Timeout:  90 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPaseoAgentTurn: %v", err)
+	}
+
+	var capturedPrompt, rawReply string
+	cur, err := NewAgentCurator(AgentCuratorConfig{
+		ProviderName: "agent:antigravity",
+		Model:        "gemini-4-hydrogen",
+		Timeout:      90 * time.Second,
+		Turn: func(ctx context.Context, prompt string) (string, error) {
+			capturedPrompt = prompt
+			reply, turnErr := turn(ctx, prompt)
+			rawReply = reply
+			return reply, turnErr
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAgentCurator: %v", err)
+	}
+
+	req := CurateRequest{
+		WorkspaceID:     "proof-ws",
+		WorkspaceKind:   storage.KindProject,
+		SourceAuthority: "agent_observed",
+		InboxItems: []InboxItemView{
+			{
+				InboxID:    uuid.New(),
+				AgentID:    "proof-agent",
+				OccurredAt: time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC),
+				Content:    "user: Our primary database is PostgreSQL 17.",
+			},
+		},
+	}
+
+	plan, err := cur.CurateBatch(context.Background(), req)
+	t.Logf("LIVE_PROOF_PROMPT:\n%s", capturedPrompt)
+	t.Logf("LIVE_PROOF_RAW_REPLY:\n%s", rawReply)
+	if err != nil {
+		t.Fatalf("CurateBatch live proof failed: %v", err)
+	}
+	planJSON, _ := json.Marshal(plan)
+	t.Logf("LIVE_PROOF_PARSED_PLAN:\n%s", string(planJSON))
+	if len(plan.Mutations) < 1 {
+		t.Fatalf("expected >= 1 mutation, got %+v", plan.Mutations)
+	}
+	if plan.APICalls < 1 || plan.PromptTokens != 0 || plan.CompletionTokens != 0 {
+		t.Fatalf("unexpected usage in agent mode: %+v", plan.CurateUsage)
 	}
 }
