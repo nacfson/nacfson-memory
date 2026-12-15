@@ -43,7 +43,6 @@ const (
 	SuiteMemoryAgentBenchConfl = "memoryagentbench_conflict"
 	defaultDrainPollInterval   = 40 * time.Millisecond
 	defaultSampleDrainTimeout  = 90 * time.Second
-	minEvalRiverJobTimeout     = 5 * time.Minute
 	defaultMaxConsecErrors     = 3
 	longMemEvalMinAccuracy     = 0.75
 	conflictResolutionMinAcc   = 0.85
@@ -1268,16 +1267,15 @@ func mergeAndDedupeResults(groups ...[]SampleResult) []SampleResult {
 	return out
 }
 
-func loadResultsFile(path string, expected RunFingerprint, logger *slog.Logger) ([]SampleResult, bool, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("read results file %q: %w", path, err)
-	}
+type parsedResultsFile struct {
+	results          []SampleResult
+	validLines       []string
+	droppedFinalLine bool
+}
+
+func parseResultsFileData(path string, data []byte, expected RunFingerprint, logger *slog.Logger) (parsedResultsFile, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, true, nil
+		return parsedResultsFile{}, nil
 	}
 
 	type numberedLine struct {
@@ -1294,18 +1292,22 @@ func loadResultsFile(path string, expected RunFingerprint, logger *slog.Logger) 
 		lines = append(lines, numberedLine{lineNo: i + 1, text: trimmed})
 	}
 	if len(lines) == 0 {
-		return nil, true, nil
+		return parsedResultsFile{}, nil
 	}
 
 	var header resultsHeaderRecord
 	if err := json.Unmarshal([]byte(lines[0].text), &header); err != nil || header.RecordType != resultsHeaderType {
-		return nil, true, fmt.Errorf("results file %q missing valid %s header on line %d", path, resultsHeaderType, lines[0].lineNo)
+		return parsedResultsFile{}, fmt.Errorf("results file %q missing valid %s header on line %d", path, resultsHeaderType, lines[0].lineNo)
 	}
 	if !reflect.DeepEqual(header.Fingerprint, expected) {
-		return nil, true, fmt.Errorf("resume config fingerprint mismatch for %q", path)
+		return parsedResultsFile{}, fmt.Errorf("resume config fingerprint mismatch for %q", path)
 	}
 
 	parsed := make([]SampleResult, 0, len(lines)-1)
+	validLines := make([]string, 0, len(lines))
+	validLines = append(validLines, lines[0].text)
+	droppedFinalLine := false
+
 	for idx := 1; idx < len(lines); idx++ {
 		nl := lines[idx]
 		var res SampleResult
@@ -1314,22 +1316,81 @@ func loadResultsFile(path string, expected RunFingerprint, logger *slog.Logger) 
 				if logger != nil {
 					logger.Warn("skipping truncated final line in results file", "path", path, "line", nl.lineNo, "err", err)
 				}
+				droppedFinalLine = true
 				continue
 			}
-			return nil, true, fmt.Errorf("corrupt result line %s:%d: %w", path, nl.lineNo, err)
+			return parsedResultsFile{}, fmt.Errorf("corrupt result line %s:%d: %w", path, nl.lineNo, err)
 		}
 		if strings.TrimSpace(res.SampleID) == "" {
 			if idx == len(lines)-1 {
 				if logger != nil {
 					logger.Warn("skipping incomplete final result record missing sample_id", "path", path, "line", nl.lineNo)
 				}
+				droppedFinalLine = true
 				continue
 			}
-			return nil, true, fmt.Errorf("corrupt result line %s:%d: missing sample_id", path, nl.lineNo)
+			return parsedResultsFile{}, fmt.Errorf("corrupt result line %s:%d: missing sample_id", path, nl.lineNo)
 		}
 		parsed = append(parsed, res)
+		validLines = append(validLines, nl.text)
 	}
-	return mergeAndDedupeResults(parsed), true, nil
+
+	return parsedResultsFile{
+		results:          mergeAndDedupeResults(parsed),
+		validLines:       validLines,
+		droppedFinalLine: droppedFinalLine,
+	}, nil
+}
+
+func loadResultsFile(path string, expected RunFingerprint, logger *slog.Logger) ([]SampleResult, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("read results file %q: %w", path, err)
+	}
+	parsed, err := parseResultsFileData(path, data, expected, logger)
+	if err != nil {
+		return nil, true, err
+	}
+	return parsed.results, true, nil
+}
+
+func rewriteResultsFileAtomic(path string, validLines []string) error {
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, ".eval-results-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp results file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		return fmt.Errorf("chmod temp results file: %w", err)
+	}
+	for _, line := range validLines {
+		if _, err := tmpFile.WriteString(line + "\n"); err != nil {
+			return fmt.Errorf("write temp results file: %w", err)
+		}
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("sync temp results file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp results file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace results file %q: %w", path, err)
+	}
+	cleanup = false
+	return nil
 }
 
 type resultsWriter struct {
@@ -1359,19 +1420,18 @@ func openResultsWriter(path string, fp RunFingerprint, resume bool) (*resultsWri
 			if !resume {
 				return nil, fmt.Errorf("results file %q already exists and is non-empty; pass --resume to continue", trimmed)
 			}
+			parsed, parseErr := parseResultsFileData(trimmed, data, fp, nil)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if parsed.droppedFinalLine || data[len(data)-1] != '\n' {
+				if err := rewriteResultsFileAtomic(trimmed, parsed.validLines); err != nil {
+					return nil, err
+				}
+			}
 			f, err := os.OpenFile(trimmed, os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {
 				return nil, fmt.Errorf("open results file %q for append: %w", trimmed, err)
-			}
-			if data[len(data)-1] != '\n' {
-				if _, wErr := f.Write([]byte("\n")); wErr != nil {
-					_ = f.Close()
-					return nil, fmt.Errorf("terminate partial line in %q: %w", trimmed, wErr)
-				}
-				if sErr := f.Sync(); sErr != nil {
-					_ = f.Close()
-					return nil, fmt.Errorf("sync results file %q: %w", trimmed, sErr)
-				}
 			}
 			return &resultsWriter{f: f}, nil
 		}
@@ -1483,11 +1543,7 @@ func loadSuiteSamples(opts RunOptions, suites []string) ([]Sample, error) {
 }
 
 func evalRiverJobTimeout(curatorTimeout time.Duration) time.Duration {
-	timeout := 2*curatorTimeout + 30*time.Second
-	if timeout < minEvalRiverJobTimeout {
-		return minEvalRiverJobTimeout
-	}
-	return timeout
+	return curation.RiverJobTimeout(curatorTimeout)
 }
 
 func evalRiverConfig(workers *river.Workers, curatorTimeout time.Duration) *river.Config {

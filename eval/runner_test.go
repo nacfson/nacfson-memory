@@ -875,6 +875,110 @@ func TestPersistenceResumeDedupTruncatedLineFingerprintAndRecompute(t *testing.T
 	}
 }
 
+func TestDoubleResumeAfterTruncatedFinalLine(t *testing.T) {
+	cfg := config.Config{CuratorModel: "c", EvalReaderModel: "r", EvalJudgeModel: "j", EmbedModel: "e", EmbedSpaceID: "sp"}
+
+	cases := []struct {
+		name         string
+		corruptTail  string
+		wantWarnSub  string
+	}{
+		{
+			name:        "malformed truncated JSON without newline",
+			corruptTail: `{"sample_id":"crashed-mid-write"`,
+			wantWarnSub: "skipping truncated final line",
+		},
+		{
+			name:        "incomplete record missing sample_id with trailing newline",
+			corruptTail: `{"dataset":"longmemeval_s"}` + "\n",
+			wantWarnSub: "skipping incomplete final result record missing sample_id",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resPath := filepath.Join(t.TempDir(), "double-resume.jsonl")
+			svcOK := &fakeServiceOps{
+				recallFn: func(retrieval.RecallRequest) (retrieval.RecallResponse, error) {
+					return retrieval.RecallResponse{
+						Memories: []retrieval.RecalledMemory{{Body: "02:30 UTC PostgreSQL 17 9090 dark mode"}},
+						Stubs:    []retrieval.MemoryStub{},
+					}, nil
+				},
+			}
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+			// Run 1: persist sample 0 only.
+			r1 := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, logger)
+			r1.svcOps = svcOK
+			r1.dbOps = &fakeDBOps{}
+			rep1, err := r1.Run(context.Background(), RunOptions{
+				Mock:            true,
+				Limit:           1,
+				ResultsPath:     resPath,
+				DrainPollPeriod: time.Millisecond,
+			})
+			if err != nil || len(rep1.Results) != 1 {
+				t.Fatalf("initial run failed: len=%d err=%v", len(rep1.Results), err)
+			}
+
+			// Simulate crash leaving a corrupt final line on disk.
+			f, err := os.OpenFile(resPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(tc.corruptTail); err != nil {
+				t.Fatal(err)
+			}
+			_ = f.Close()
+
+			// Resume 1: strip corrupt final line atomically and append sample 1.
+			logBuf.Reset()
+			r2 := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, logger)
+			r2.svcOps = svcOK
+			r2.dbOps = &fakeDBOps{}
+			rep2, err := r2.Run(context.Background(), RunOptions{
+				Mock:            true,
+				Limit:           2,
+				ResultsPath:     resPath,
+				Resume:          true,
+				DrainPollPeriod: time.Millisecond,
+			})
+			if err != nil || len(rep2.Results) != 2 {
+				t.Fatalf("first resume failed: len=%d err=%v", len(rep2.Results), err)
+			}
+			if !strings.Contains(logBuf.String(), tc.wantWarnSub) {
+				t.Fatalf("expected warning %q on first resume, logs=%s", tc.wantWarnSub, logBuf.String())
+			}
+
+			// Resume 2: must succeed cleanly with zero corrupt-line errors or warnings.
+			logBuf.Reset()
+			r3 := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, logger)
+			r3.svcOps = svcOK
+			r3.dbOps = &fakeDBOps{}
+			rep3, err := r3.Run(context.Background(), RunOptions{
+				Mock:            true,
+				ResultsPath:     resPath,
+				Resume:          true,
+				DrainPollPeriod: time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("second resume failed: %v", err)
+			}
+			if strings.Contains(logBuf.String(), "skipping") {
+				t.Fatalf("unexpected truncated-line warning on second resume: %s", logBuf.String())
+			}
+			if len(rep3.Results) != 4 || !rep3.Passed {
+				t.Fatalf("expected all 4 mock results passing on second resume, got len=%d passed=%v", len(rep3.Results), rep3.Passed)
+			}
+			if got := len(svcOK.workspaces); got != 4 {
+				t.Fatalf("expected exactly 4 workspaces ingested across 3 runs (1+1+2), got %d", got)
+			}
+		})
+	}
+}
+
 func TestChatHelperUsageDecoding(t *testing.T) {
 	ctx := context.Background()
 	var includeUsage atomic.Bool
