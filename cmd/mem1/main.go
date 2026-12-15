@@ -375,12 +375,25 @@ func runEval(ctx context.Context, args []string, envLookup func(string) (string,
 	datasetDir := fs.String("dataset-dir", "eval/datasets", "directory containing benchmark JSONL files")
 	limit := fs.Int("limit", 0, "optional sample limit (0 = all)")
 	mock := fs.Bool("mock", false, "run offline synthetic 4-sample mock suite")
+	rawArm := fs.Bool("raw-arm", false, "run in-memory lexical raw-turn control arm at --max-tokens")
+	resultsOut := fs.String("results-out", "", "path to append per-sample JSONL results")
+	resume := fs.Bool("resume", false, "resume from --results-out, skipping completed samples")
+	drainTimeout := fs.Duration("drain-timeout", 0, "per-session queue drain timeout (0 uses runner default 90s)")
+	expectCuratorBase := fs.String("expect-curator-base", "", "require resolved MEM1_CURATOR_BASE_URL to match in live mode")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return eval.ExitCodeFlagError
 	}
 	if *maxTokens < 1 || *maxTokens > retrieval.MaxAgentTokens {
 		fmt.Fprintf(stderr, "eval failed: --max-tokens must be between 1 and %d\n", retrieval.MaxAgentTokens)
-		return 2
+		return eval.ExitCodeFlagError
+	}
+	if *drainTimeout < 0 {
+		fmt.Fprintln(stderr, "eval failed: --drain-timeout must be >= 0")
+		return eval.ExitCodeFlagError
+	}
+	if *resume && strings.TrimSpace(*resultsOut) == "" {
+		fmt.Fprintln(stderr, "eval failed: --resume requires --results-out")
+		return eval.ExitCodeFlagError
 	}
 
 	lookup := envLookup
@@ -403,24 +416,41 @@ func runEval(ctx context.Context, args []string, envLookup func(string) (string,
 	cfg, err := config.LoadFromLookup(config.ModeEval, lookup)
 	if err != nil {
 		fmt.Fprintf(stderr, "config error: %v\n", err)
-		return 1
+		return eval.ExitCodeFail
 	}
 	if !*mock {
 		if err := cfg.ValidateEvalLive(); err != nil {
 			fmt.Fprintf(stderr, "eval live config error: %v\n", err)
-			return 1
+			return eval.ExitCodeFail
+		}
+		if cfg.CuratorProvider == config.ProviderMock || cfg.EmbedProvider == config.ProviderMock {
+			fmt.Fprintf(stderr, "eval live config error: mock provider is forbidden in live mode (curator=%q embed=%q)\n", cfg.CuratorProvider, cfg.EmbedProvider)
+			return eval.ExitCodeFail
+		}
+		if expectedBase := strings.TrimRight(strings.TrimSpace(*expectCuratorBase), "/"); expectedBase != "" {
+			if cfg.ChatMode == config.ChatModeAgent {
+				fmt.Fprintf(stderr, "eval live config error: --expect-curator-base=%q is incompatible with MEM1_CHAT_MODE=agent\n", *expectCuratorBase)
+				return eval.ExitCodeFail
+			}
+			resolvedBase := strings.TrimRight(strings.TrimSpace(cfg.CuratorBaseURL), "/")
+			if resolvedBase != expectedBase {
+				fmt.Fprintf(stderr, "eval live config error: resolved MEM1_CURATOR_BASE_URL=%q does not match --expect-curator-base=%q\n", cfg.CuratorBaseURL, *expectCuratorBase)
+				return eval.ExitCodeFail
+			}
 		}
 	}
+
+	eval.LogResolvedConfig(stderr, cfg, *mock)
 
 	cur, err := buildCurator(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "curator init failed: %v\n", err)
-		return 1
+		return eval.ExitCodeFail
 	}
 	emb, err := buildEmbedder(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "embedder init failed: %v\n", err)
-		return 1
+		return eval.ExitCodeFail
 	}
 
 	var (
@@ -430,31 +460,55 @@ func runEval(ctx context.Context, args []string, envLookup func(string) (string,
 	if *mock {
 		reader = eval.MockReader{}
 		judge = eval.MockJudge{}
-	} else {
-		reader, err = eval.NewOpenAIReader(eval.OpenAIChatConfig{
-			BaseURL: cfg.EvalReaderBaseURL,
-			APIKey:  cfg.EvalReaderAPIKey,
-			Model:   cfg.EvalReaderModel,
+	} else if cfg.ChatMode == config.ChatModeAgent {
+		turnFn, err := buildAgentTurn(cfg)
+		if err != nil {
+			fmt.Fprintf(stderr, "eval agent init failed: %v\n", err)
+			return eval.ExitCodeFail
+		}
+		reader, err = eval.NewAgentReader(eval.AgentChatConfig{
+			Turn:    turnFn,
+			Timeout: cfg.ChatAgentTimeout,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "eval reader init failed: %v\n", err)
-			return 1
+			return eval.ExitCodeFail
 		}
-		judge, err = eval.NewOpenAIJudge(eval.OpenAIChatConfig{
-			BaseURL: cfg.EvalJudgeBaseURL,
-			APIKey:  cfg.EvalJudgeAPIKey,
-			Model:   cfg.EvalJudgeModel,
+		judge, err = eval.NewAgentJudge(eval.AgentChatConfig{
+			Turn:    turnFn,
+			Timeout: cfg.ChatAgentTimeout,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "eval judge init failed: %v\n", err)
-			return 1
+			return eval.ExitCodeFail
+		}
+	} else {
+		reader, err = eval.NewOpenAIReader(eval.OpenAIChatConfig{
+			BaseURL:           cfg.EvalReaderBaseURL,
+			APIKey:            cfg.EvalReaderAPIKey,
+			Model:             cfg.EvalReaderModel,
+			ProviderSessionID: cfg.ProviderSessionID,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "eval reader init failed: %v\n", err)
+			return eval.ExitCodeFail
+		}
+		judge, err = eval.NewOpenAIJudge(eval.OpenAIChatConfig{
+			BaseURL:           cfg.EvalJudgeBaseURL,
+			APIKey:            cfg.EvalJudgeAPIKey,
+			Model:             cfg.EvalJudgeModel,
+			ProviderSessionID: cfg.ProviderSessionID,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "eval judge init failed: %v\n", err)
+			return eval.ExitCodeFail
 		}
 	}
 
 	store, err := storage.OpenPools(ctx, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "database open failed: %v\n", err)
-		return 1
+		return eval.ExitCodeFail
 	}
 	defer store.Close()
 
@@ -463,24 +517,32 @@ func runEval(ctx context.Context, args []string, envLookup func(string) (string,
 
 	suites := splitCSV(*suiteFlag)
 	report, err := runner.Run(ctx, eval.RunOptions{
-		Suites:     suites,
-		DatasetDir: *datasetDir,
-		MaxTokens:  *maxTokens,
-		Limit:      *limit,
-		Mock:       *mock,
+		Suites:       suites,
+		DatasetDir:   *datasetDir,
+		MaxTokens:    *maxTokens,
+		Limit:        *limit,
+		Mock:         *mock,
+		RawArm:       *rawArm,
+		ResultsPath:  strings.TrimSpace(*resultsOut),
+		Resume:       *resume,
+		DrainTimeout: *drainTimeout,
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, eval.ErrRunIncomplete) {
 		fmt.Fprintf(stderr, "eval failed: %v\n", err)
-		return 1
+		return eval.ExitCodeFail
+	}
+	if errors.Is(err, eval.ErrRunIncomplete) {
+		fmt.Fprintf(stderr, "eval incomplete: %v\n", err)
+		if code := writeJSON(stdout, stderr, report); code != 0 {
+			return code
+		}
+		return eval.ExitCodeIncomplete
 	}
 
 	if code := writeJSON(stdout, stderr, report); code != 0 {
 		return code
 	}
-	if !report.Passed {
-		return 1
-	}
-	return 0
+	return eval.ExitCodeForEval(report, nil)
 }
 
 func runList(ctx context.Context, args []string, envLookup func(string) (string, bool), stdout, stderr io.Writer) int {
