@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,9 +29,13 @@ const (
 	defaultCuratorTimeout   = 30 * time.Second
 	defaultAgentTurnTimeout = 120 * time.Second
 	paseoRunGraceMargin     = 5 * time.Second
+	paseoRunMinGraceMargin  = 500 * time.Millisecond
 	paseoLogsTimeout        = 10 * time.Second
 	paseoDeleteTimeout      = 5 * time.Second
-	maxPaseoPromptArgBytes  = 96 * 1024
+	// MaxPaseoAgentPromptBytes bounds a single argv prompt passed to
+	// `paseo agent run -- <prompt>` safely below Linux's 128 KiB MAX_ARG_STRLEN limit.
+	MaxPaseoAgentPromptBytes   = 96 * 1024
+	curatorAgentResponseFooter = "\n\n[RESPONSE FORMAT]\nReturn ONLY a single valid JSON object matching {\"mutations\":[...]}."
 )
 
 // AgentTurnFunc executes a single stateless headless-agent turn for prompt and returns
@@ -88,9 +93,38 @@ func parseCreatedWorkspaceID(stderr []byte) string {
 
 func defaultSafePaseoMode(provider string) string {
 	if strings.EqualFold(strings.TrimSpace(provider), "antigravity") {
-		return "default"
+		return "plan"
 	}
 	return ""
+}
+
+func normalizePaseoMode(mode string) string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(strings.ReplaceAll(mode, "_", " "))))
+	return strings.Join(fields, "-")
+}
+
+func resolveSafePaseoMode(provider, requestedMode string) (string, error) {
+	defaultMode := defaultSafePaseoMode(provider)
+	if strings.TrimSpace(requestedMode) == "" {
+		if defaultMode == "" {
+			return "", fmt.Errorf("no known read-only paseo mode for provider %q; pass Mode: %q explicitly or use %q", provider, "plan", "antigravity")
+		}
+		return defaultMode, nil
+	}
+
+	norm := normalizePaseoMode(requestedMode)
+	switch norm {
+	case "default", "accept-edits", "acceptedits", "auto", "auto-review", "full", "full-access", "fullaccess",
+		"bypass", "bypass-permissions", "bypasspermissions", "dont-ask", "dontask", "yolo", "write", "edit", "write-approval":
+		return "", fmt.Errorf("paseo mode %q is forbidden (permissive/mutating modes are rejected; use %q)", requestedMode, "plan")
+	}
+	if defaultMode == "" && norm != "plan" {
+		return "", fmt.Errorf("provider %q has no known read-only mode; only Mode %q is permitted (got %q)", provider, "plan", requestedMode)
+	}
+	if norm != "plan" {
+		return "", fmt.Errorf("paseo mode %q is not an allowed read-only mode for provider %q (only %q is permitted)", requestedMode, provider, "plan")
+	}
+	return "plan", nil
 }
 
 func sanitizedPaseoEnv(parentEnv []string) []string {
@@ -154,8 +188,14 @@ type paseoLogItem struct {
 // NewPaseoAgentTurn constructs an AgentTurnFunc backed by the Paseo CLI
 // (`paseo agent run ... --json` followed by `paseo --json agent logs <id>` and cleanup delete).
 // Each turn runs in a fresh empty 0700 temp directory (--cwd) with an allowlisted env
-// (preserving PASEO_HOST for optional OS-sandboxed daemon targeting), a fail-closed --mode,
-// rejection of "permission" status, and fail-closed rejection if any tool_call log item appears.
+// (preserving PASEO_HOST for optional OS-sandboxed daemon targeting), a fail-closed --mode plan
+// (rejecting permissive/mutating modes and unknown providers without explicit Mode "plan"),
+// rejection of non-"completed" status (including "permission"), and fail-closed rejection if any
+// tool_call log item appears.
+//
+// Residual security boundary: `paseo` exposes no `--no-tools` or chroot/filesystem-jail flag
+// at the daemon layer, so `--mode plan` blocks mutations and shell execution while daemon-level
+// read isolation remains a residual boundary (which is why ModeServe forbids MEM1_CHAT_MODE=agent).
 func NewPaseoAgentTurn(cfg PaseoAgentConfig) (AgentTurnFunc, error) {
 	return newPaseoAgentTurnWithRunner(cfg, execCommandRunner)
 }
@@ -173,12 +213,9 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 	if binary == "" {
 		binary = "paseo"
 	}
-	mode := strings.TrimSpace(cfg.Mode)
-	if mode == "" {
-		mode = defaultSafePaseoMode(provider)
-	}
-	if mode == "" {
-		return nil, fmt.Errorf("no safe default paseo mode configured for provider %q; set explicit Mode or use %q", provider, "antigravity")
+	mode, err := resolveSafePaseoMode(provider, cfg.Mode)
+	if err != nil {
+		return nil, err
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -189,8 +226,8 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 	}
 
 	return func(ctx context.Context, prompt string) (string, error) {
-		if len(prompt) > maxPaseoPromptArgBytes {
-			return "", fmt.Errorf("paseo agent prompt size %d bytes exceeds safe argv limit %d bytes", len(prompt), maxPaseoPromptArgBytes)
+		if len(prompt) > MaxPaseoAgentPromptBytes {
+			return "", fmt.Errorf("paseo agent prompt size %d bytes exceeds safe argv limit %d bytes", len(prompt), MaxPaseoAgentPromptBytes)
 		}
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -206,7 +243,7 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 				budget = rem
 			}
 		}
-		waitArg, runTimeout := planPaseoRunTimeout(budget)
+		waitArg, _, runTimeout := planPaseoRunTimeout(budget)
 
 		// Isolate each turn in a fresh empty working directory and allowlisted env
 		// so untrusted prompt text cannot reach the host repo, .env, or MEM1_* secrets.
@@ -236,9 +273,18 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 			prompt,
 		}
 
-		runCtx, runCancel := context.WithTimeout(ctx, runTimeout)
-		defer runCancel()
-		runStdout, runStderr, err := runCmd(runCtx, execOpts, binary, runArgs...)
+		// Keep execCtx strictly longer than --wait-timeout even if caller ctx carries a tight
+		// deadline so paseo exits cleanly with agentId JSON; forward explicit cancellation immediately.
+		execCtx, execCancel := context.WithTimeout(context.WithoutCancel(ctx), runTimeout)
+		stopCancel := context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				execCancel()
+			}
+		})
+		runStdout, runStderr, err := runCmd(execCtx, execOpts, binary, runArgs...)
+		stopCancel()
+		execCancel()
+
 		if wsID := parseCreatedWorkspaceID(runStderr); wsID != "" {
 			defer func() {
 				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), paseoDeleteTimeout)
@@ -246,24 +292,27 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 				_, _, _ = runCmd(cleanCtx, execOpts, binary, "workspace", "archive", wsID, "--json")
 			}()
 		}
+
+		var runOut paseoRunOutput
+		runDecodeErr := json.Unmarshal(runStdout, &runOut)
+		agentID := strings.TrimSpace(runOut.AgentID)
+		if agentID != "" {
+			defer func() {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), paseoDeleteTimeout)
+				defer cleanCancel()
+				_, _, _ = runCmd(cleanCtx, execOpts, binary, "agent", "delete", agentID, "--json")
+			}()
+		}
+
 		if err != nil {
 			return "", formatCmdFailure("paseo agent run", err, runStderr, runStdout)
 		}
-
-		var runOut paseoRunOutput
-		if err := json.Unmarshal(runStdout, &runOut); err != nil {
-			return "", fmt.Errorf("decode paseo agent run output: %w", err)
+		if runDecodeErr != nil {
+			return "", fmt.Errorf("decode paseo agent run output: %w", runDecodeErr)
 		}
-		agentID := strings.TrimSpace(runOut.AgentID)
 		if agentID == "" {
 			return "", errors.New("paseo agent run output missing agentId")
 		}
-		defer func() {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), paseoDeleteTimeout)
-			defer cleanCancel()
-			_, _, _ = runCmd(cleanCtx, execOpts, binary, "agent", "delete", agentID, "--json")
-		}()
-
 		if runOut.Status != "completed" {
 			return "", fmt.Errorf("paseo agent turn finished with status %q (expected \"completed\")", runOut.Status)
 		}
@@ -289,26 +338,27 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 // planPaseoRunTimeout ensures --wait-timeout always expires strictly before
 // exec.CommandContext's deadline so paseo can flush JSON output and allow
 // ephemeral agent/workspace cleanup without being SIGKILLed mid-exit.
-func planPaseoRunTimeout(budget time.Duration) (waitArg string, runTimeout time.Duration) {
-	var waitSecs int
+func planPaseoRunTimeout(budget time.Duration) (waitArg string, waitDur time.Duration, runTimeout time.Duration) {
 	switch {
-	case budget > paseoRunGraceMargin+time.Second:
-		waitSecs = int((budget - paseoRunGraceMargin) / time.Second)
-		runTimeout = budget
-	case budget > time.Second:
-		waitSecs = int(budget / time.Second)
-		if time.Duration(waitSecs)*time.Second == budget {
-			waitSecs--
-		}
+	case budget >= paseoRunGraceMargin+time.Second:
+		waitSecs := int(math.Floor((budget - paseoRunGraceMargin).Seconds()))
 		if waitSecs < 1 {
 			waitSecs = 1
 		}
+		waitDur = time.Duration(waitSecs) * time.Second
+		runTimeout = budget
+	case budget >= time.Second+paseoRunMinGraceMargin:
+		waitSecs := int(math.Floor((budget - paseoRunMinGraceMargin).Seconds()))
+		if waitSecs < 1 {
+			waitSecs = 1
+		}
+		waitDur = time.Duration(waitSecs) * time.Second
 		runTimeout = budget
 	default:
-		waitSecs = 1
-		runTimeout = time.Second + paseoRunGraceMargin
+		waitDur = time.Second
+		runTimeout = time.Second + paseoRunMinGraceMargin
 	}
-	return fmt.Sprintf("%ds", waitSecs), runTimeout
+	return fmt.Sprintf("%ds", int(waitDur/time.Second)), waitDur, runTimeout
 }
 
 func formatCmdFailure(op string, err error, stderr, stdout []byte) error {
@@ -716,7 +766,7 @@ func (c *OpenAICurator) invokeAgentTurn(ctx context.Context, messages []chatMess
 	turnCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	prompt := renderBoundedCuratorAgentPrompt(messages, payload, maxPaseoPromptArgBytes)
+	prompt := renderBoundedCuratorAgentPrompt(messages, payload, MaxPaseoAgentPromptBytes)
 	reply, err := c.agentTurn(turnCtx, prompt)
 	if err != nil {
 		return "", false, fmt.Errorf("call curator agent: %w", err)
@@ -738,7 +788,7 @@ func renderCuratorAgentPrompt(messages []chatMessage) string {
 		b.WriteString(msg.Content)
 		b.WriteString("\n\n")
 	}
-	b.WriteString("[RESPONSE FORMAT]\nReturn ONLY a single valid JSON object matching {\"mutations\":[...]}.")
+	b.WriteString(strings.TrimPrefix(curatorAgentResponseFooter, "\n\n"))
 	return b.String()
 }
 
@@ -783,13 +833,9 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 
 	// Stage 3: progressively clamp candidate bodies while keeping candidate refs and topic keys.
 	if len(p.Candidates) > 0 {
-		for _, capBytes := range []int{2048, 1024, 512, 256, 0} {
+		for _, capBytes := range []int{4096, 2048, 1024, 512, 256} {
 			for i := range p.Candidates {
-				if capBytes == 0 {
-					p.Candidates[i].Body = ""
-				} else {
-					p.Candidates[i].Body = clampFieldUTF8(p.Candidates[i].Body, capBytes)
-				}
+				p.Candidates[i].Body = clampFieldUTF8(p.Candidates[i].Body, capBytes)
 			}
 			if prompt = rerender(); len(prompt) <= maxBytes {
 				return prompt
@@ -797,7 +843,15 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 		}
 	}
 
-	// Stage 4: drop repair assistant echo completely if still over limit.
+	// Stage 4: trim trailing candidates when many candidate headers alone exceed budget.
+	for len(p.Candidates) > 0 {
+		p.Candidates = p.Candidates[:len(p.Candidates)-1]
+		if prompt = rerender(); len(prompt) <= maxBytes {
+			return prompt
+		}
+	}
+
+	// Stage 5: drop repair assistant echo completely if still over limit.
 	if len(msgs) >= 4 && msgs[2].Role == "assistant" && msgs[2].Content != "" {
 		msgs[2].Content = ""
 		if prompt = rerender(); len(prompt) <= maxBytes {
@@ -805,9 +859,9 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 		}
 	}
 
-	// Stage 5: progressively clamp inbox item contents while preserving every I1..In ref.
+	// Stage 6: progressively clamp inbox item contents while preserving every I1..In ref.
 	if len(p.InboxItems) > 0 {
-		for _, capBytes := range []int{16384, 8192, 4096, 2048, 1024, 512, 256} {
+		for _, capBytes := range []int{16384, 8192, 4096, 2048, 1024, 512, 256, 64} {
 			for i := range p.InboxItems {
 				p.InboxItems[i].Content = clampFieldUTF8(p.InboxItems[i].Content, capBytes)
 			}
@@ -817,7 +871,11 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 		}
 	}
 
-	// Stage 6: final UTF-8 hard clamp so argv limit is never exceeded.
+	// Stage 7: final UTF-8 hard clamp preserving the response format footer when space permits.
+	if maxBytes > len(curatorAgentResponseFooter)+32 {
+		head := strings.TrimSuffix(prompt, curatorAgentResponseFooter)
+		return truncateUTF8Bytes(head, maxBytes-len(curatorAgentResponseFooter)) + curatorAgentResponseFooter
+	}
 	return truncateUTF8Bytes(prompt, maxBytes)
 }
 
