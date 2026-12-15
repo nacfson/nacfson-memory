@@ -354,8 +354,29 @@ func TestLoadChatModeConfig(t *testing.T) {
 	if got := agentEvalCfg.EffectiveCuratorTimeout(); got != 45*time.Second {
 		t.Fatalf("EffectiveCuratorTimeout() = %s, want 45s in agent mode", got)
 	}
-	if err := agentEvalCfg.ValidateEvalLive(); err != nil {
-		t.Fatalf("ValidateEvalLive failed in agent mode without HTTP reader/judge: %v", err)
+	// On PR #6, runEval still builds HTTP OpenAIReader/OpenAIJudge, so ValidateEvalLive
+	// must still require MEM1_EVAL_READER_* and MEM1_EVAL_JUDGE_* and enforce ZDR checks.
+	if err := agentEvalCfg.ValidateEvalLive(); err == nil ||
+		!strings.Contains(err.Error(), "MEM1_EVAL_READER") ||
+		!strings.Contains(err.Error(), "MEM1_EVAL_JUDGE") {
+		t.Fatalf("expected ValidateEvalLive to require HTTP Reader/Judge in PR #6, got %v", err)
+	}
+	nonZDRAgentEvalCfg := agentEvalCfg
+	nonZDRAgentEvalCfg.EvalReaderBaseURL = "http://insecure.example.com/v1"
+	nonZDRAgentEvalCfg.EvalReaderModel = "gpt-4o-mini"
+	nonZDRAgentEvalCfg.EvalReaderAPIKey = "sk-reader"
+	nonZDRAgentEvalCfg.EvalJudgeBaseURL = "https://api.openai.com/v1"
+	nonZDRAgentEvalCfg.EvalJudgeModel = "gpt-4o-mini"
+	nonZDRAgentEvalCfg.EvalJudgeAPIKey = "sk-judge"
+	if err := nonZDRAgentEvalCfg.ValidateEvalLive(); err == nil ||
+		!strings.Contains(err.Error(), "MEM1_EVAL_READER") ||
+		!strings.Contains(err.Error(), "endpoint policy violation") {
+		t.Fatalf("expected ZDR rejection on non-HTTPS eval reader in agent mode, got %v", err)
+	}
+	validAgentEvalCfg := nonZDRAgentEvalCfg
+	validAgentEvalCfg.EvalReaderBaseURL = "https://api.openai.com/v1"
+	if err := validAgentEvalCfg.ValidateEvalLive(); err != nil {
+		t.Fatalf("expected ValidateEvalLive to pass with valid ZDR Reader/Judge in agent mode, got %v", err)
 	}
 
 	// Agent mode still requires HTTP embedder credentials.

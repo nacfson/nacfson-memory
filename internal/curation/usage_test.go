@@ -390,6 +390,12 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 	if _, err := NewPaseoAgentTurn(PaseoAgentConfig{Provider: "antigravity"}); err == nil {
 		t.Fatal("expected error when model is empty")
 	}
+	if _, err := NewPaseoAgentTurn(PaseoAgentConfig{Provider: "unknown-provider", Model: "m"}); err == nil {
+		t.Fatal("expected fail-closed error when provider has no safe default mode and Mode is unset")
+	}
+	if _, err := NewPaseoAgentTurn(PaseoAgentConfig{Provider: "unknown-provider", Model: "m", Mode: "safe"}); err != nil {
+		t.Fatalf("expected explicit Mode to satisfy unknown provider, got %v", err)
+	}
 
 	t.Run("happy path isolates cwd/env, sets safe mode, joins assistant chunks, and cleans up agent and created workspace", func(t *testing.T) {
 		t.Setenv("MEM1_DATABASE_URL", "postgres://secret:pw@127.0.0.1:5432/mem1")
@@ -501,7 +507,7 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 			"--model", "gemini-4-hydrogen",
 			"--cwd", capturedDir,
 			"--mode", "default",
-			"--wait-timeout", "2s",
+			"--wait-timeout", "1s",
 			"--json",
 			"--", "-dash-prefixed prompt",
 		}
@@ -614,6 +620,220 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 			t.Fatal("expected ephemeral agent deletion after logs error")
 		}
 	})
+
+	t.Run("oversized prompt fails before spawning paseo subprocess", func(t *testing.T) {
+		called := false
+		turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+			Provider: "antigravity",
+			Model:    "gemini-4-hydrogen",
+			Timeout:  5 * time.Second,
+		}, func(_ context.Context, _ cmdExecOpts, _ string, _ ...string) ([]byte, []byte, error) {
+			called = true
+			return nil, nil, errors.New("should not run")
+		})
+		if err != nil {
+			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+		}
+		oversized := strings.Repeat("x", maxPaseoPromptArgBytes+1)
+		if _, err := turn(context.Background(), oversized); err == nil || !strings.Contains(err.Error(), "argv limit") {
+			t.Fatalf("expected argv limit error, got %v", err)
+		}
+		if called {
+			t.Fatal("expected oversized prompt to be rejected before exec")
+		}
+	})
+
+	t.Run("expired parent deadline after run still allows bounded agent logs while explicit cancel skips logs", func(t *testing.T) {
+		// Simulate explicit cancellation during run: logs must be skipped and agent deleted.
+		parentCtx, cancelParent := context.WithCancel(context.Background())
+		var canceledLogsCalled bool
+		var canceledDeleted bool
+		turnCanceled, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+			Provider: "antigravity",
+			Model:    "gemini-4-hydrogen",
+			Timeout:  2 * time.Second,
+		}, func(_ context.Context, _ cmdExecOpts, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
+				cancelParent()
+				return []byte(`{"agentId":"agent-cancel","status":"completed"}`), nil, nil
+			}
+			if len(args) >= 3 && args[0] == "--json" && args[1] == "agent" && args[2] == "logs" {
+				canceledLogsCalled = true
+				return nil, nil, nil
+			}
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
+				canceledDeleted = true
+				return []byte(`{"deletedCount":1}`), nil, nil
+			}
+			return nil, nil, nil
+		})
+		if err != nil {
+			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+		}
+		if _, err := turnCanceled(parentCtx, "hi"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if canceledLogsCalled || !canceledDeleted {
+			t.Fatalf("expected logs skipped and agent deleted on cancel, logs=%v deleted=%v", canceledLogsCalled, canceledDeleted)
+		}
+
+		// Simulate deadline expiry right as run completes: logs must still run with bounded context.
+		dlCtx, cancelDL := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelDL()
+		var dlDeleted bool
+		var dlLogsValid bool
+		turnDL, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+			Provider: "antigravity",
+			Model:    "gemini-4-hydrogen",
+			Timeout:  2 * time.Second,
+		}, func(cmdCtx context.Context, _ cmdExecOpts, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
+				time.Sleep(30 * time.Millisecond)
+				return []byte(`{"agentId":"agent-dl","status":"completed"}`), nil, nil
+			}
+			if len(args) >= 3 && args[0] == "--json" && args[1] == "agent" && args[2] == "logs" {
+				_, hasDL := cmdCtx.Deadline()
+				dlLogsValid = hasDL && cmdCtx.Err() == nil
+				return []byte(`{"agentId":"agent-dl","items":[{"type":"assistant_message","text":"ok"}]}`), nil, nil
+			}
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
+				dlDeleted = true
+				return []byte(`{"deletedCount":1}`), nil, nil
+			}
+			return nil, nil, nil
+		})
+		if err != nil {
+			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+		}
+		reply, err := turnDL(dlCtx, "hi")
+		if err != nil || reply != "ok" {
+			t.Fatalf("expected bounded logs grace recovery, got reply=%q err=%v", reply, err)
+		}
+		if !dlLogsValid || !dlDeleted {
+			t.Fatalf("expected bounded valid logs ctx and delete on expired deadline, logsValid=%v deleted=%v", dlLogsValid, dlDeleted)
+		}
+	})
+}
+
+func TestPlanPaseoRunTimeout(t *testing.T) {
+	budgets := []time.Duration{
+		120 * time.Second,
+		90 * time.Second,
+		45 * time.Second,
+		6 * time.Second,
+		5 * time.Second,
+		1500 * time.Millisecond,
+		1 * time.Second,
+		500 * time.Millisecond,
+	}
+	for _, b := range budgets {
+		waitArg, runTimeout := planPaseoRunTimeout(b)
+		waitDur, err := time.ParseDuration(waitArg)
+		if err != nil {
+			t.Fatalf("ParseDuration(%q) for budget %s: %v", waitArg, b, err)
+		}
+		if waitDur < time.Second {
+			t.Fatalf("waitDur %s < 1s for budget %s", waitDur, b)
+		}
+		if waitDur >= runTimeout {
+			t.Fatalf("waitDur %s >= runTimeout %s for budget %s", waitDur, runTimeout, b)
+		}
+	}
+}
+
+func TestAgentCuratorBoundsLargePromptBelowArgvLimit(t *testing.T) {
+	inboxID1 := uuid.New()
+	inboxID2 := uuid.New()
+	cands := make([]CandidateView, 10)
+	for i := range cands {
+		cands[i] = CandidateView{
+			MemoryID:        uuid.New(),
+			Durability:      storage.DurabilityDurable,
+			TopicKey:        "topic-key-" + strings.Repeat("a", 10),
+			CurrentVersion:  2,
+			SummaryStub:     "Candidate summary",
+			Body:            strings.Repeat("B", 10*1024),
+			PrevSummaryStub: "Previous summary",
+			PrevBody:        strings.Repeat("P", 10*1024),
+		}
+	}
+
+	req := CurateRequest{
+		WorkspaceID:     "ws-large",
+		WorkspaceKind:   storage.KindProject,
+		SourceAuthority: "agent_observed",
+		InboxItems: []InboxItemView{
+			{
+				InboxID:    inboxID1,
+				AgentID:    "agent-1",
+				OccurredAt: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
+				Content:    strings.Repeat("I", 16*1024),
+			},
+			{
+				InboxID:    inboxID2,
+				AgentID:    "agent-1",
+				OccurredAt: time.Date(2026, 12, 15, 0, 1, 0, 0, time.UTC),
+				Content:    strings.Repeat("J", 16*1024),
+			},
+		},
+		Candidates: cands,
+	}
+
+	var capturedPrompts []string
+	cur, err := NewAgentCurator(AgentCuratorConfig{
+		ProviderName: "agent:antigravity",
+		Model:        "gemini-4-hydrogen",
+		Timeout:      30 * time.Second,
+		Turn: func(_ context.Context, prompt string) (string, error) {
+			capturedPrompts = append(capturedPrompts, prompt)
+			if len(capturedPrompts) == 1 {
+				// Trigger repair pass with an 8 KiB malformed response.
+				return strings.Repeat("Z", 8192), nil
+			}
+			return `{"mutations":[{"inbox_ids":["I1","I2"],"action":"noop","category":"project_technical","target_memory_id":null,"durability":"","topic_key":"","summary_stub":"","body":"","depends_on":[],"rationale":"done"}]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAgentCurator: %v", err)
+	}
+
+	plan, err := cur.CurateBatch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CurateBatch failed on oversized prompt: %v", err)
+	}
+	if len(plan.Mutations) != 1 || len(capturedPrompts) != 2 {
+		t.Fatalf("expected 1 mutation and 2 passes (initial + repair), got muts=%d calls=%d", len(plan.Mutations), len(capturedPrompts))
+	}
+
+	for passIdx, prompt := range capturedPrompts {
+		if len(prompt) > maxPaseoPromptArgBytes {
+			t.Fatalf("pass %d prompt size %d exceeds maxPaseoPromptArgBytes %d", passIdx, len(prompt), maxPaseoPromptArgBytes)
+		}
+		if !strings.Contains(prompt, "[RESPONSE FORMAT]") {
+			t.Fatalf("pass %d prompt missing [RESPONSE FORMAT]", passIdx)
+		}
+		userStart := strings.Index(prompt, "[USER]\n")
+		if userStart < 0 {
+			t.Fatalf("pass %d prompt missing [USER] block", passIdx)
+		}
+		rest := prompt[userStart+len("[USER]\n"):]
+		userEnd := strings.Index(rest, "\n\n[")
+		if userEnd < 0 {
+			t.Fatalf("pass %d prompt missing block end after [USER]", passIdx)
+		}
+		var parsed PromptPayload
+		if err := json.Unmarshal([]byte(rest[:userEnd]), &parsed); err != nil {
+			t.Fatalf("pass %d [USER] payload is not valid JSON: %v", passIdx, err)
+		}
+		if len(parsed.InboxItems) != 2 || parsed.InboxItems[0].Ref != "I1" || parsed.InboxItems[1].Ref != "I2" {
+			t.Fatalf("pass %d lost inbox refs: %+v", passIdx, parsed.InboxItems)
+		}
+		for i, cand := range parsed.Candidates {
+			if cand.PrevBody != "" || cand.PrevSummaryStub != "" {
+				t.Fatalf("pass %d candidate %d retained prev fields when shrinking", passIdx, i)
+			}
+		}
+	}
 }
 
 func TestSanitizedPaseoEnv(t *testing.T) {
