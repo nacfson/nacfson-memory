@@ -391,16 +391,44 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 		t.Fatal("expected error when model is empty")
 	}
 
-	t.Run("happy path separates stderr, joins assistant chunks, and deletes ephemeral agent", func(t *testing.T) {
+	t.Run("happy path isolates cwd/env, sets safe mode, joins assistant chunks, and cleans up agent and created workspace", func(t *testing.T) {
+		t.Setenv("MEM1_DATABASE_URL", "postgres://secret:pw@127.0.0.1:5432/mem1")
+		t.Setenv("MEM1_ADMIN_TOKEN", "admin-secret")
+		t.Setenv("MEM1_AGENT_TOKEN", "agent-secret")
+		t.Setenv("MEM1_EMBED_API_KEY", "embed-secret")
+		t.Setenv("OPENCODE_EVAL_KEY", "opencode-secret")
+		t.Setenv("PASEO_WORKSPACE_ID", "wks_caller_should_not_leak")
+		t.Setenv("PASEO_AGENT_ID", "agent_caller_should_not_leak")
+		t.Setenv("PASEO_AGENT_CWD", "/home/nacfson/Projects/nacfson-memory")
+		t.Setenv("BB_THREAD_STORAGE", "/tmp/bb-secret")
+		t.Setenv("PASEO_HOME", "/tmp/paseo-home-ok")
+		t.Setenv("LC_ALL", "C.UTF-8")
+
 		var calls [][]string
+		var capturedDir string
+		var capturedEnv []string
 		turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
 			Provider: "antigravity",
 			Model:    "gemini-4-hydrogen",
 			Timeout:  1500 * time.Millisecond,
-		}, func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+		}, func(_ context.Context, opts cmdExecOpts, name string, args ...string) ([]byte, []byte, error) {
 			calls = append(calls, append([]string{name}, args...))
 			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
-				return []byte(`{"agentId":"agent-123","status":"completed","provider":"antigravity"}`), []byte("Using workspace wks_1\n"), nil
+				capturedDir = opts.Dir
+				capturedEnv = append([]string(nil), opts.Env...)
+
+				info, statErr := os.Stat(opts.Dir)
+				if statErr != nil {
+					t.Fatalf("stat isolated dir %q: %v", opts.Dir, statErr)
+				}
+				if !info.IsDir() || info.Mode().Perm() != 0o700 {
+					t.Fatalf("expected 0700 isolated dir, got mode=%v isDir=%v", info.Mode().Perm(), info.IsDir())
+				}
+				entries, readErr := os.ReadDir(opts.Dir)
+				if readErr != nil || len(entries) != 0 {
+					t.Fatalf("expected empty isolated dir, entries=%d err=%v", len(entries), readErr)
+				}
+				return []byte(`{"agentId":"agent-123","status":"completed","provider":"antigravity"}`), []byte("Created workspace wks_ephemeral_1 - mem1-paseo-turn\n"), nil
 			}
 			if len(args) >= 3 && args[0] == "--json" && args[1] == "agent" && args[2] == "logs" {
 				logs := `{"agentId":"agent-123","items":[` +
@@ -415,6 +443,9 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
 				return []byte(`{"deletedCount":1}`), nil, nil
 			}
+			if len(args) >= 2 && args[0] == "workspace" && args[1] == "archive" {
+				return []byte(`{"archived":true}`), nil, nil
+			}
 			return nil, nil, errors.New("unexpected command")
 		})
 		if err != nil {
@@ -428,11 +459,52 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 		if reply != `{"ok":true}` {
 			t.Fatalf("reply = %q, want %q", reply, `{"ok":true}`)
 		}
-		if len(calls) != 3 {
-			t.Fatalf("expected 3 CLI calls (run, logs, delete), got %d: %+v", len(calls), calls)
+		if _, statErr := os.Stat(capturedDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected isolated temp dir %q to be removed after turn, stat err=%v", capturedDir, statErr)
+		}
+		if capturedEnv == nil {
+			t.Fatal("expected non-nil sanitized env slice")
+		}
+		envMap := make(map[string]string, len(capturedEnv))
+		for _, kv := range capturedEnv {
+			k, v, ok := strings.Cut(kv, "=")
+			if ok {
+				envMap[k] = v
+			}
+		}
+		if envMap["PASEO_HOME"] != "/tmp/paseo-home-ok" || envMap["LC_ALL"] != "C.UTF-8" {
+			t.Fatalf("expected allowlisted vars preserved, got envMap=%+v", envMap)
+		}
+		for _, forbidden := range []string{
+			"MEM1_DATABASE_URL",
+			"MEM1_ADMIN_TOKEN",
+			"MEM1_AGENT_TOKEN",
+			"MEM1_EMBED_API_KEY",
+			"OPENCODE_EVAL_KEY",
+			"PASEO_WORKSPACE_ID",
+			"PASEO_AGENT_ID",
+			"PASEO_AGENT_CWD",
+			"BB_THREAD_STORAGE",
+		} {
+			if _, exists := envMap[forbidden]; exists {
+				t.Fatalf("sanitized env leaked %s", forbidden)
+			}
+		}
+		if len(calls) != 4 {
+			t.Fatalf("expected 4 CLI calls (run, logs, delete, archive), got %d: %+v", len(calls), calls)
 		}
 		runArgs := calls[0]
-		wantRunPrefix := []string{"paseo", "agent", "run", "--title", "mem1-chat-turn", "--provider", "antigravity", "--model", "gemini-4-hydrogen", "--wait-timeout", "2s", "--json", "--", "-dash-prefixed prompt"}
+		wantRunPrefix := []string{
+			"paseo", "agent", "run",
+			"--title", "mem1-chat-turn",
+			"--provider", "antigravity",
+			"--model", "gemini-4-hydrogen",
+			"--cwd", capturedDir,
+			"--mode", "default",
+			"--wait-timeout", "2s",
+			"--json",
+			"--", "-dash-prefixed prompt",
+		}
 		if strings.Join(runArgs, "\x00") != strings.Join(wantRunPrefix, "\x00") {
 			t.Fatalf("run args = %q, want %q", runArgs, wantRunPrefix)
 		}
@@ -442,32 +514,74 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 		if strings.Join(calls[2], " ") != "paseo agent delete agent-123 --json" {
 			t.Fatalf("delete args = %q", calls[2])
 		}
+		if strings.Join(calls[3], " ") != "paseo workspace archive wks_ephemeral_1 --json" {
+			t.Fatalf("archive args = %q", calls[3])
+		}
 	})
 
-	t.Run("non-completed status deletes agent and surfaces error", func(t *testing.T) {
-		var deleted bool
+	t.Run("Using workspace stderr does not archive workspace", func(t *testing.T) {
+		var calls [][]string
 		turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
 			Provider: "antigravity",
 			Model:    "gemini-4-hydrogen",
 			Timeout:  5 * time.Second,
-		}, func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		}, func(_ context.Context, _ cmdExecOpts, name string, args ...string) ([]byte, []byte, error) {
+			calls = append(calls, append([]string{name}, args...))
 			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
-				return []byte(`{"agentId":"agent-timeout","status":"timeout"}`), nil, nil
+				return []byte(`{"agentId":"agent-existing","status":"completed"}`), []byte("Using workspace wks_1\n"), nil
+			}
+			if len(args) >= 3 && args[0] == "--json" && args[1] == "agent" && args[2] == "logs" {
+				return []byte(`{"agentId":"agent-existing","items":[{"type":"assistant_message","text":"ok"}]}`), nil, nil
 			}
 			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
-				deleted = true
 				return []byte(`{"deletedCount":1}`), nil, nil
 			}
-			return nil, nil, errors.New("should not call logs on timeout")
+			return nil, nil, errors.New("unexpected command")
 		})
 		if err != nil {
 			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
 		}
-		if _, err := turn(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), "timeout") {
-			t.Fatalf("expected timeout status error, got %v", err)
+		if _, err := turn(context.Background(), "hi"); err != nil {
+			t.Fatalf("turn: %v", err)
 		}
-		if !deleted {
-			t.Fatal("expected ephemeral agent deletion after non-completed status")
+		if len(calls) != 3 {
+			t.Fatalf("expected 3 CLI calls without workspace archive, got %d: %+v", len(calls), calls)
+		}
+	})
+
+	t.Run("non-completed status deletes agent, cleans temp dir, and surfaces error", func(t *testing.T) {
+		for _, status := range []string{"timeout", "permission"} {
+			t.Run(status, func(t *testing.T) {
+				var deleted bool
+				var capturedDir string
+				turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+					Provider: "antigravity",
+					Model:    "gemini-4-hydrogen",
+					Timeout:  5 * time.Second,
+				}, func(_ context.Context, opts cmdExecOpts, _ string, args ...string) ([]byte, []byte, error) {
+					if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
+						capturedDir = opts.Dir
+						return []byte(`{"agentId":"agent-` + status + `","status":"` + status + `"}`), nil, nil
+					}
+					if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
+						deleted = true
+						return []byte(`{"deletedCount":1}`), nil, nil
+					}
+					return nil, nil, errors.New("should not call logs on non-completed status")
+				})
+				if err != nil {
+					t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+				}
+				if _, err := turn(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), status) {
+					t.Fatalf("expected %s status error, got %v", status, err)
+				}
+				if !deleted {
+					t.Fatal("expected ephemeral agent deletion after non-completed status")
+				}
+				if _, statErr := os.Stat(capturedDir); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("expected isolated temp dir %q removed on error, stat err=%v", capturedDir, statErr)
+				}
+			})
 		}
 	})
 
@@ -477,7 +591,7 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 			Provider: "antigravity",
 			Model:    "gemini-4-hydrogen",
 			Timeout:  5 * time.Second,
-		}, func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		}, func(_ context.Context, _ cmdExecOpts, _ string, args ...string) ([]byte, []byte, error) {
 			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
 				return []byte(`{"agentId":"agent-err","status":"completed"}`), nil, nil
 			}
@@ -500,6 +614,45 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 			t.Fatal("expected ephemeral agent deletion after logs error")
 		}
 	})
+}
+
+func TestSanitizedPaseoEnv(t *testing.T) {
+	empty := sanitizedPaseoEnv(nil)
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty slice for nil input, got %#v", empty)
+	}
+
+	in := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/home/test",
+		"LC_CTYPE=en_US.UTF-8",
+		"PASEO_HOME=/tmp/paseo",
+		"PASEO_HOST=localhost:6768",
+		"MEM1_DATABASE_URL=postgres://secret",
+		"MEM1_ADMIN_TOKEN=tok",
+		"MEM1_AGENT_TOKEN=tok2",
+		"MEM1_EMBED_API_KEY=sk-123",
+		"OPENAI_API_KEY=sk-456",
+		"OPENCODE_EVAL_KEY=oc-789",
+		"PASEO_WORKSPACE_ID=wks_123",
+		"PASEO_AGENT_ID=ag_123",
+		"PASEO_AGENT_CWD=/repo",
+		"PASEO_THREAD_STORAGE=/tmp/storage",
+		"BB_THREAD_STORAGE=/tmp/bb",
+		"ANTIGRAVITY_AGENT=1",
+		"MALFORMED_NO_EQUALS",
+	}
+	got := sanitizedPaseoEnv(in)
+	want := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/home/test",
+		"LC_CTYPE=en_US.UTF-8",
+		"PASEO_HOME=/tmp/paseo",
+		"PASEO_HOST=localhost:6768",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("sanitizedPaseoEnv mismatch:\ngot:  %v\nwant: %v", got, want)
+	}
 }
 
 func TestAgentCuratorLiveSingleTurnProof(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/nacfson/nacfson-memory/internal/config"
 	"github.com/nacfson/nacfson-memory/internal/service"
 	"github.com/nacfson/nacfson-memory/internal/storage"
 )
@@ -245,5 +246,44 @@ func TestCLIEnvFileFlagAndMem1EnvFile(t *testing.T) {
 	missingPath := filepath.Join(t.TempDir(), "does-not-exist.env")
 	if code := run([]string{"--env-file=" + missingPath, "dead-letters"}, &out, &errBuf); code != 1 {
 		t.Fatalf("missing env file expected exit 1, got %d (stderr=%s)", code, errBuf.String())
+	}
+}
+
+func TestServeRiverConfigJobTimeout(t *testing.T) {
+	shortCfg := config.Config{
+		ChatMode:       config.ChatModeHTTP,
+		CuratorTimeout: 30 * time.Second,
+	}
+	if got := serveRiverConfig(shortCfg, nil, nil).JobTimeout; got != 5*time.Minute {
+		t.Fatalf("JobTimeout for 30s curator = %s, want 5m0s floor", got)
+	}
+
+	longCfg := config.Config{
+		ChatMode:       config.ChatModeHTTP,
+		CuratorTimeout: 3 * time.Minute,
+	}
+	if got := serveRiverConfig(longCfg, nil, nil).JobTimeout; got != 6*time.Minute+30*time.Second {
+		t.Fatalf("JobTimeout for 3m curator = %s, want 6m30s", got)
+	}
+
+	agentCfg := config.Config{
+		ChatMode:         config.ChatModeAgent,
+		CuratorTimeout:   30 * time.Second,
+		ChatAgentTimeout: 3 * time.Minute,
+	}
+	if got := serveRiverConfig(agentCfg, nil, nil).JobTimeout; got != 6*time.Minute+30*time.Second {
+		t.Fatalf("JobTimeout for 3m agent timeout = %s, want 6m30s", got)
+	}
+}
+
+func TestBuildCuratorRejectsAgentInServeMode(t *testing.T) {
+	_, err := buildCurator(config.Config{
+		Mode:              config.ModeServe,
+		ChatMode:          config.ChatModeAgent,
+		ChatAgentProvider: "antigravity",
+		ChatAgentModel:    "gemini-4-hydrogen",
+	})
+	if err == nil || !strings.Contains(err.Error(), "MEM1_CHAT_MODE=agent") {
+		t.Fatalf("expected serve-mode MEM1_CHAT_MODE=agent error, got %v", err)
 	}
 }

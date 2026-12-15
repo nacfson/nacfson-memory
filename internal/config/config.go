@@ -348,6 +348,9 @@ func (c Config) validateModeSpecific() error {
 		if err == nil && !isLoopback && c.AgentToken == "" {
 			errs = append(errs, fmt.Errorf("MEM1_AGENT_TOKEN is required when MEM1_HTTP_ADDR (%q) binds non-loopback", c.HTTPAddr))
 		}
+		if c.ChatMode == ChatModeAgent {
+			errs = append(errs, errors.New("MEM1_CHAT_MODE=agent is only supported in eval mode; serve mode requires MEM1_CHAT_MODE=http"))
+		}
 		if err := c.validateCurator(); err != nil {
 			errs = append(errs, err)
 		}
