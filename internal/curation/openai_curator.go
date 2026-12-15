@@ -227,7 +227,7 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 
 	return func(ctx context.Context, prompt string) (string, error) {
 		if len(prompt) > MaxPaseoAgentPromptBytes {
-			return "", fmt.Errorf("paseo agent prompt size %d bytes exceeds safe argv limit %d bytes", len(prompt), MaxPaseoAgentPromptBytes)
+			return "", fmt.Errorf("%w: paseo agent prompt size %d bytes exceeds safe argv limit %d bytes", ErrPromptTooLarge, len(prompt), MaxPaseoAgentPromptBytes)
 		}
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -873,7 +873,7 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 		}
 	}
 
-	return "", fmt.Errorf("curator agent prompt size %d bytes exceeds safe argv limit %d bytes without truncating inbox items", len(prompt), maxBytes)
+	return "", fmt.Errorf("%w: curator agent prompt size %d bytes exceeds safe argv limit %d bytes without truncating inbox items", ErrPromptTooLarge, len(prompt), maxBytes)
 }
 
 func clampFieldUTF8(s string, maxBytes int) string {
