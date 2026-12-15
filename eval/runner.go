@@ -648,6 +648,16 @@ func evalRiverConfig(workers *river.Workers, curatorTimeout time.Duration) *rive
 	}
 }
 
+func evalDrainTimeout(requested, curatorTimeout time.Duration) time.Duration {
+	if requested > 0 {
+		return requested
+	}
+	if jobTimeout := curation.RiverJobTimeout(curatorTimeout); jobTimeout > defaultSampleDrainTimeout {
+		return jobTimeout
+	}
+	return defaultSampleDrainTimeout
+}
+
 // Run executes the requested evaluation suites using an embedded in-process River client.
 func (r *Runner) Run(ctx context.Context, opts RunOptions) (EvalReport, error) {
 	maxToks := retrieval.ClampMaxTokens(opts.MaxTokens)
@@ -778,7 +788,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (EvalReport, error) {
 				}
 			}
 			// Drain after each session so multi-session updates see earlier curated candidates.
-			if err := r.drainQueues(ctx, opts.DrainPollPeriod, opts.DrainTimeout); err != nil {
+			if err := r.drainQueues(ctx, opts.DrainPollPeriod, evalDrainTimeout(opts.DrainTimeout, r.cfg.EffectiveCuratorTimeout())); err != nil {
 				return EvalReport{}, fmt.Errorf("drain queues after session %s (%s): %w", sess.SessionID, sample.SampleID, err)
 			}
 		}
@@ -838,6 +848,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (EvalReport, error) {
 }
 
 func (r *Runner) drainQueues(ctx context.Context, pollPeriod, timeout time.Duration) error {
+	timeout = evalDrainTimeout(timeout, r.cfg.EffectiveCuratorTimeout())
 	return WaitForQueueDrain(ctx, pollPeriod, timeout, func(checkCtx context.Context) (int64, int64, error) {
 		var pendingInbox, activeJobs int64
 		if err := r.store.CurationPool.QueryRow(checkCtx, `

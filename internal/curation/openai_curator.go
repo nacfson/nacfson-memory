@@ -762,11 +762,15 @@ func (c *OpenAICurator) invokeAndDecode(ctx context.Context, messages []chatMess
 }
 
 func (c *OpenAICurator) invokeAgentTurn(ctx context.Context, messages []chatMessage, payload PromptPayload, usage *CurateUsage) (string, bool, error) {
+	prompt, err := renderBoundedCuratorAgentPrompt(messages, payload, MaxPaseoAgentPromptBytes)
+	if err != nil {
+		return "", false, fmt.Errorf("build curator agent prompt: %w", err)
+	}
+
 	usage.APICalls++
 	turnCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	prompt := renderBoundedCuratorAgentPrompt(messages, payload, MaxPaseoAgentPromptBytes)
 	reply, err := c.agentTurn(turnCtx, prompt)
 	if err != nil {
 		return "", false, fmt.Errorf("call curator agent: %w", err)
@@ -792,10 +796,10 @@ func renderCuratorAgentPrompt(messages []chatMessage) string {
 	return b.String()
 }
 
-func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPayload, maxBytes int) string {
+func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPayload, maxBytes int) (string, error) {
 	prompt := renderCuratorAgentPrompt(messages)
 	if maxBytes <= 0 || len(prompt) <= maxBytes {
-		return prompt
+		return prompt, nil
 	}
 
 	msgs := append([]chatMessage(nil), messages...)
@@ -819,7 +823,7 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 			p.Candidates[i].PrevSummaryStub = ""
 		}
 		if prompt = rerender(); len(prompt) <= maxBytes {
-			return prompt
+			return prompt, nil
 		}
 	}
 
@@ -827,7 +831,7 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 	if len(msgs) >= 4 && msgs[2].Role == "assistant" && len(msgs[2].Content) > 2048 {
 		msgs[2].Content = clampFieldUTF8(msgs[2].Content, 2048)
 		if prompt = rerender(); len(prompt) <= maxBytes {
-			return prompt
+			return prompt, nil
 		}
 	}
 
@@ -838,7 +842,7 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 				p.Candidates[i].Body = clampFieldUTF8(p.Candidates[i].Body, capBytes)
 			}
 			if prompt = rerender(); len(prompt) <= maxBytes {
-				return prompt
+				return prompt, nil
 			}
 		}
 	}
@@ -847,36 +851,29 @@ func renderBoundedCuratorAgentPrompt(messages []chatMessage, payload PromptPaylo
 	for len(p.Candidates) > 0 {
 		p.Candidates = p.Candidates[:len(p.Candidates)-1]
 		if prompt = rerender(); len(prompt) <= maxBytes {
-			return prompt
+			return prompt, nil
 		}
 	}
 
-	// Stage 5: drop repair assistant echo completely if still over limit.
-	if len(msgs) >= 4 && msgs[2].Role == "assistant" && msgs[2].Content != "" {
-		msgs[2].Content = ""
-		if prompt = rerender(); len(prompt) <= maxBytes {
-			return prompt
+	// Stage 5: drop repair assistant echo and clamp oversized repair user text if still over limit.
+	if len(msgs) >= 4 {
+		changed := false
+		if msgs[2].Role == "assistant" && msgs[2].Content != "" {
+			msgs[2].Content = ""
+			changed = true
 		}
-	}
-
-	// Stage 6: progressively clamp inbox item contents while preserving every I1..In ref.
-	if len(p.InboxItems) > 0 {
-		for _, capBytes := range []int{16384, 8192, 4096, 2048, 1024, 512, 256, 64} {
-			for i := range p.InboxItems {
-				p.InboxItems[i].Content = clampFieldUTF8(p.InboxItems[i].Content, capBytes)
-			}
+		if msgs[3].Role == "user" && len(msgs[3].Content) > 2048 {
+			msgs[3].Content = clampFieldUTF8(msgs[3].Content, 2048)
+			changed = true
+		}
+		if changed {
 			if prompt = rerender(); len(prompt) <= maxBytes {
-				return prompt
+				return prompt, nil
 			}
 		}
 	}
 
-	// Stage 7: final UTF-8 hard clamp preserving the response format footer when space permits.
-	if maxBytes > len(curatorAgentResponseFooter)+32 {
-		head := strings.TrimSuffix(prompt, curatorAgentResponseFooter)
-		return truncateUTF8Bytes(head, maxBytes-len(curatorAgentResponseFooter)) + curatorAgentResponseFooter
-	}
-	return truncateUTF8Bytes(prompt, maxBytes)
+	return "", fmt.Errorf("curator agent prompt size %d bytes exceeds safe argv limit %d bytes without truncating inbox items", len(prompt), maxBytes)
 }
 
 func clampFieldUTF8(s string, maxBytes int) string {

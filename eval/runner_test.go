@@ -206,3 +206,18 @@ func TestEvalRiverConfigJobTimeout(t *testing.T) {
 		t.Fatalf("JobTimeout for 3m agent = %s, want 6m30s", got)
 	}
 }
+
+func TestEvalDrainTimeout(t *testing.T) {
+	if got := evalDrainTimeout(25*time.Second, 3*time.Minute); got != 25*time.Second {
+		t.Fatalf("explicit drain timeout = %s, want 25s", got)
+	}
+	if got := evalDrainTimeout(0, 30*time.Second); got != 5*time.Minute {
+		t.Fatalf("default drain timeout for 30s HTTP curator = %s, want 5m0s", got)
+	}
+	if got := evalDrainTimeout(0, config.DefaultChatAgentTimeout); got != 5*time.Minute {
+		t.Fatalf("default drain timeout for 120s agent = %s, want 5m0s", got)
+	}
+	if got := evalDrainTimeout(0, 3*time.Minute); got != 6*time.Minute+30*time.Second {
+		t.Fatalf("default drain timeout for 3m agent = %s, want 6m30s", got)
+	}
+}
