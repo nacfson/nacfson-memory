@@ -440,7 +440,6 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 				logs := `{"agentId":"agent-123","items":[` +
 					`{"type":"user_message","text":"prompt ignored"},` +
 					`{"type":"reasoning","text":"thinking ignored"},` +
-					`{"type":"tool_call","text":"tool ignored"},` +
 					`{"type":"assistant_message","text":"{\"ok\":","messageId":"step-1"},` +
 					`{"type":"assistant_message","text":"true}","messageId":"step-1"}` +
 					`]}`
@@ -618,6 +617,40 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 		}
 		if !deleted {
 			t.Fatal("expected ephemeral agent deletion after logs error")
+		}
+	})
+
+	t.Run("tool_call log item fails closed and deletes agent", func(t *testing.T) {
+		var deleted bool
+		turn, err := newPaseoAgentTurnWithRunner(PaseoAgentConfig{
+			Provider: "antigravity",
+			Model:    "gemini-4-hydrogen",
+			Timeout:  5 * time.Second,
+		}, func(_ context.Context, _ cmdExecOpts, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "run" {
+				return []byte(`{"agentId":"agent-tool","status":"completed"}`), nil, nil
+			}
+			if len(args) >= 3 && args[0] == "--json" && args[1] == "agent" && args[2] == "logs" {
+				logs := `{"agentId":"agent-tool","items":[` +
+					`{"type":"tool_call","text":"read_file .env"},` +
+					`{"type":"assistant_message","text":"{\"mutations\":[]}"}` +
+					`]}`
+				return []byte(logs), nil, nil
+			}
+			if len(args) >= 2 && args[0] == "agent" && args[1] == "delete" {
+				deleted = true
+				return []byte(`{"deletedCount":1}`), nil, nil
+			}
+			return nil, nil, nil
+		})
+		if err != nil {
+			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
+		}
+		if _, err := turn(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), "forbidden tool") {
+			t.Fatalf("expected forbidden tool error, got %v", err)
+		}
+		if !deleted {
+			t.Fatal("expected ephemeral agent deletion after forbidden tool_call")
 		}
 	})
 

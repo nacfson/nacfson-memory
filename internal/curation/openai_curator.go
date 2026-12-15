@@ -153,6 +153,9 @@ type paseoLogItem struct {
 
 // NewPaseoAgentTurn constructs an AgentTurnFunc backed by the Paseo CLI
 // (`paseo agent run ... --json` followed by `paseo --json agent logs <id>` and cleanup delete).
+// Each turn runs in a fresh empty 0700 temp directory (--cwd) with an allowlisted env
+// (preserving PASEO_HOST for optional OS-sandboxed daemon targeting), a fail-closed --mode,
+// rejection of "permission" status, and fail-closed rejection if any tool_call log item appears.
 func NewPaseoAgentTurn(cfg PaseoAgentConfig) (AgentTurnFunc, error) {
 	return newPaseoAgentTurnWithRunner(cfg, execCommandRunner)
 }
@@ -328,6 +331,11 @@ func capSnippet(b []byte, maxBytes int) string {
 }
 
 func extractAssistantMessage(items []paseoLogItem) (string, error) {
+	for _, it := range items {
+		if it.Type == "tool_call" {
+			return "", errors.New("paseo agent invoked forbidden tool during tool-free chat turn")
+		}
+	}
 	lastIdx := -1
 	for i := len(items) - 1; i >= 0; i-- {
 		if items[i].Type == "assistant_message" && strings.TrimSpace(items[i].Text) != "" {
