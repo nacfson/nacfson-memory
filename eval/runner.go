@@ -1619,6 +1619,16 @@ func evalRiverJobTimeout(curatorTimeout time.Duration) time.Duration {
 	return curation.RiverJobTimeout(curatorTimeout)
 }
 
+func evalDrainTimeout(requested, curatorTimeout time.Duration) time.Duration {
+	if requested > 0 {
+		return requested
+	}
+	if jobTimeout := curation.RiverJobTimeout(curatorTimeout); jobTimeout > defaultSampleDrainTimeout {
+		return jobTimeout
+	}
+	return defaultSampleDrainTimeout
+}
+
 func evalRiverConfig(workers *river.Workers, curatorTimeout time.Duration) *river.Config {
 	return &river.Config{
 		Queues:            storage.RiverQueues(),
@@ -1858,6 +1868,7 @@ func (r *Runner) runCuratedSample(
 	if len(sample.GeneralTurns) > 0 {
 		drainWorkspaces = append(drainWorkspaces, storage.WorkspaceGeneral)
 	}
+	drainTimeout := evalDrainTimeout(opts.DrainTimeout, r.cfg.EffectiveCuratorTimeout())
 
 	for _, sess := range sample.Sessions {
 		for _, turn := range sess.Turns {
@@ -1878,12 +1889,12 @@ func (r *Runner) runCuratedSample(
 				return fmt.Errorf("ingest turn on sample %s: %w", sample.SampleID, err), errors.Is(err, service.ErrPayloadTooLarge)
 			}
 		}
-		if err := drainQueuesForWorkspaces(ctx, dbOps, drainWorkspaces, opts.DrainPollPeriod, opts.DrainTimeout); err != nil {
+		if err := drainQueuesForWorkspaces(ctx, dbOps, drainWorkspaces, opts.DrainPollPeriod, drainTimeout); err != nil {
 			return fmt.Errorf("drain queues after session %s (%s): %w", sess.SessionID, sample.SampleID, err), false
 		}
 	}
 	if len(sample.Sessions) == 0 && len(sample.GeneralTurns) > 0 {
-		if err := drainQueuesForWorkspaces(ctx, dbOps, drainWorkspaces, opts.DrainPollPeriod, opts.DrainTimeout); err != nil {
+		if err := drainQueuesForWorkspaces(ctx, dbOps, drainWorkspaces, opts.DrainPollPeriod, drainTimeout); err != nil {
 			return fmt.Errorf("drain queues for general turns (%s): %w", sample.SampleID, err), false
 		}
 	}
@@ -1996,6 +2007,7 @@ func drainQueuesForWorkspaces(ctx context.Context, dbOps evalDBOps, workspaces [
 }
 
 func (r *Runner) drainQueues(ctx context.Context, pollPeriod, timeout time.Duration) error {
+	timeout = evalDrainTimeout(timeout, r.cfg.EffectiveCuratorTimeout())
 	return WaitForQueueDrain(ctx, pollPeriod, timeout, func(checkCtx context.Context) (int64, int64, error) {
 		var pendingInbox, activeJobs int64
 		if err := r.store.CurationPool.QueryRow(checkCtx, `

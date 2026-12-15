@@ -1028,6 +1028,57 @@ func TestAgentCuratorTrimsTrailingCandidatesWhenOverLimit(t *testing.T) {
 	}
 }
 
+func TestAgentCuratorRejectsOversizedInboxItemsWithoutTruncating(t *testing.T) {
+	req := CurateRequest{
+		WorkspaceID:     "ws-oversized-inbox",
+		WorkspaceKind:   storage.KindProject,
+		SourceAuthority: "agent_observed",
+		InboxItems: []InboxItemView{
+			{
+				InboxID:    uuid.New(),
+				AgentID:    "agent-1",
+				OccurredAt: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
+				Content:    strings.Repeat("I", 60*1024),
+			},
+			{
+				InboxID:    uuid.New(),
+				AgentID:    "agent-1",
+				OccurredAt: time.Date(2026, 12, 15, 0, 1, 0, 0, time.UTC),
+				Content:    strings.Repeat("J", 60*1024),
+			},
+		},
+	}
+
+	called := false
+	cur, err := NewAgentCurator(AgentCuratorConfig{
+		ProviderName: "agent:antigravity",
+		Model:        "gemini-4-hydrogen",
+		Timeout:      30 * time.Second,
+		Turn: func(_ context.Context, _ string) (string, error) {
+			called = true
+			return `{"mutations":[]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAgentCurator: %v", err)
+	}
+
+	_, err = cur.CurateBatch(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "argv limit") || !strings.Contains(err.Error(), "without truncating inbox items") {
+		t.Fatalf("expected explicit prompt size error without truncating inbox items, got %v", err)
+	}
+	if called {
+		t.Fatal("expected Turn not to be invoked when inbox items exceed argv limit")
+	}
+	var usageErr *CurateUsageError
+	if !errors.As(err, &usageErr) {
+		t.Fatalf("expected *CurateUsageError, got %T", err)
+	}
+	if usageErr.Usage.APICalls != 0 {
+		t.Fatalf("expected APICalls == 0 when prompt rejected pre-turn, got %d", usageErr.Usage.APICalls)
+	}
+}
+
 func TestSanitizedPaseoEnv(t *testing.T) {
 	empty := sanitizedPaseoEnv(nil)
 	if empty == nil || len(empty) != 0 {
