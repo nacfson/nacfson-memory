@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -39,6 +40,7 @@ type PaseoAgentConfig struct {
 	Binary   string
 	Provider string
 	Model    string
+	Mode     string
 	Timeout  time.Duration
 }
 
@@ -50,15 +52,83 @@ type AgentCuratorConfig struct {
 	Timeout      time.Duration
 }
 
-type cmdRunnerFunc func(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error)
+type cmdExecOpts struct {
+	Dir string
+	Env []string
+}
 
-func execCommandRunner(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+type cmdRunnerFunc func(ctx context.Context, opts cmdExecOpts, name string, args ...string) (stdout, stderr []byte, err error)
+
+func execCommandRunner(ctx context.Context, opts cmdExecOpts, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if opts.Dir != "" {
+		cmd.Dir = opts.Dir
+	}
+	if opts.Env != nil {
+		cmd.Env = opts.Env
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+var paseoCreatedWorkspaceRe = regexp.MustCompile(`(?m)^Created workspace (wks_[A-Za-z0-9_-]+)\b`)
+
+func parseCreatedWorkspaceID(stderr []byte) string {
+	m := paseoCreatedWorkspaceRe.FindSubmatch(stderr)
+	if len(m) < 2 {
+		return ""
+	}
+	return string(m[1])
+}
+
+func defaultSafePaseoMode(provider string) string {
+	if strings.EqualFold(strings.TrimSpace(provider), "antigravity") {
+		return "default"
+	}
+	return ""
+}
+
+func sanitizedPaseoEnv(parentEnv []string) []string {
+	out := make([]string, 0, 16)
+	for _, entry := range parentEnv {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := entry[:eq]
+		switch key {
+		case "PATH",
+			"HOME",
+			"USER",
+			"LOGNAME",
+			"TMPDIR",
+			"LANG",
+			"TZ",
+			"TERM",
+			"PASEO_HOME",
+			"PASEO_HOST",
+			"XDG_CONFIG_HOME",
+			"XDG_CACHE_HOME",
+			"XDG_RUNTIME_DIR",
+			"SSL_CERT_FILE",
+			"SSL_CERT_DIR",
+			"HTTP_PROXY",
+			"HTTPS_PROXY",
+			"NO_PROXY",
+			"http_proxy",
+			"https_proxy",
+			"no_proxy":
+			out = append(out, entry)
+		default:
+			if strings.HasPrefix(key, "LC_") {
+				out = append(out, entry)
+			}
+		}
+	}
+	return out
 }
 
 type paseoRunOutput struct {
@@ -98,6 +168,10 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 	if binary == "" {
 		binary = "paseo"
 	}
+	mode := strings.TrimSpace(cfg.Mode)
+	if mode == "" {
+		mode = defaultSafePaseoMode(provider)
+	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultAgentTurnTimeout
@@ -113,6 +187,21 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 			return "", err
 		}
 
+		// Isolate each turn in a fresh empty working directory and allowlisted env
+		// so untrusted prompt text cannot reach the host repo, .env, or MEM1_* secrets.
+		turnDir, err := os.MkdirTemp("", "mem1-paseo-turn-*")
+		if err != nil {
+			return "", fmt.Errorf("create isolated agent cwd: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(turnDir) }()
+		if err := os.Chmod(turnDir, 0o700); err != nil {
+			return "", fmt.Errorf("chmod isolated agent cwd: %w", err)
+		}
+		execOpts := cmdExecOpts{
+			Dir: turnDir,
+			Env: sanitizedPaseoEnv(os.Environ()),
+		}
+
 		waitDur := timeout
 		if dl, ok := turnCtx.Deadline(); ok {
 			if rem := time.Until(dl); rem < waitDur {
@@ -121,18 +210,31 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 		}
 		waitArg := formatPaseoWaitTimeout(waitDur)
 
-		runStdout, runStderr, err := runCmd(
-			turnCtx,
-			binary,
+		runArgs := []string{
 			"agent", "run",
 			"--title", "mem1-chat-turn",
 			"--provider", provider,
 			"--model", model,
+			"--cwd", turnDir,
+		}
+		if mode != "" {
+			runArgs = append(runArgs, "--mode", mode)
+		}
+		runArgs = append(runArgs,
 			"--wait-timeout", waitArg,
 			"--json",
 			"--",
 			prompt,
 		)
+
+		runStdout, runStderr, err := runCmd(turnCtx, execOpts, binary, runArgs...)
+		if wsID := parseCreatedWorkspaceID(runStderr); wsID != "" {
+			defer func() {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), paseoDeleteTimeout)
+				defer cleanCancel()
+				_, _, _ = runCmd(cleanCtx, execOpts, binary, "workspace", "archive", wsID, "--json")
+			}()
+		}
 		if err != nil {
 			return "", formatCmdFailure("paseo agent run", err, runStderr, runStdout)
 		}
@@ -148,14 +250,14 @@ func newPaseoAgentTurnWithRunner(cfg PaseoAgentConfig, runCmd cmdRunnerFunc) (Ag
 		defer func() {
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), paseoDeleteTimeout)
 			defer cleanCancel()
-			_, _, _ = runCmd(cleanCtx, binary, "agent", "delete", agentID, "--json")
+			_, _, _ = runCmd(cleanCtx, execOpts, binary, "agent", "delete", agentID, "--json")
 		}()
 
 		if runOut.Status != "completed" {
 			return "", fmt.Errorf("paseo agent turn finished with status %q (expected \"completed\")", runOut.Status)
 		}
 
-		logStdout, logStderr, err := runCmd(turnCtx, binary, "--json", "agent", "logs", agentID)
+		logStdout, logStderr, err := runCmd(turnCtx, execOpts, binary, "--json", "agent", "logs", agentID)
 		if err != nil {
 			return "", formatCmdFailure("paseo agent logs", err, logStderr, logStdout)
 		}

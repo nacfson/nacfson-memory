@@ -28,7 +28,23 @@ const (
 	maxCandidateLexicalQueryBytes = 512
 	defaultHistoryRetainN         = 20
 	provisionalReplayLimit        = 10
+
+	// MinRiverJobTimeout is the floor for River curation job execution timeouts.
+	MinRiverJobTimeout = 5 * time.Minute
 )
+
+// RiverJobTimeout computes a River JobTimeout with headroom for an initial
+// curator pass, one repair pass, and post-curation DB/embedding work.
+func RiverJobTimeout(curatorTimeout time.Duration) time.Duration {
+	if curatorTimeout < 0 {
+		curatorTimeout = 0
+	}
+	timeout := 2*curatorTimeout + 30*time.Second
+	if timeout < MinRiverJobTimeout {
+		return MinRiverJobTimeout
+	}
+	return timeout
+}
 
 // WorkerDeps groups dependencies shared across River background curation workers.
 type WorkerDeps struct {

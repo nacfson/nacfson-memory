@@ -302,8 +302,7 @@ func TestLoadChatModeConfig(t *testing.T) {
 		t.Fatalf("ChatMode = %q, want %q", explicitHTTPCfg.ChatMode, ChatModeHTTP)
 	}
 
-	// Agent mode works in serve and eval without HTTP curator/reader/judge or session ID,
-	// while still enforcing HTTP embedder validation.
+	// Agent mode is rejected in serve mode so untrusted HTTP traffic cannot invoke coding agents.
 	agentServeEnv := map[string]string{
 		"MEM1_DATABASE_URL":   "postgres://mem1:mem1@127.0.0.1:5432/mem1",
 		"MEM1_ADMIN_TOKEN":    "admin-secret-token",
@@ -311,15 +310,29 @@ func TestLoadChatModeConfig(t *testing.T) {
 		"MEM1_EMBED_BASE_URL": "https://api.openai.com/v1",
 		"MEM1_EMBED_API_KEY":  "sk-embed-key",
 	}
-	agentServeCfg, err := LoadFromLookup(ModeServe, envLookup(agentServeEnv))
-	if err != nil {
-		t.Fatalf("MEM1_CHAT_MODE=agent serve failed: %v", err)
+	if _, err := LoadFromLookup(ModeServe, envLookup(agentServeEnv)); err == nil ||
+		!strings.Contains(err.Error(), "MEM1_CHAT_MODE=agent") ||
+		!strings.Contains(err.Error(), "eval") {
+		t.Fatalf("expected serve-mode MEM1_CHAT_MODE=agent rejection, got %v", err)
 	}
-	if agentServeCfg.ChatMode != ChatModeAgent ||
-		agentServeCfg.ChatAgentProvider != "antigravity" ||
-		agentServeCfg.ChatAgentModel != "gemini-4-hydrogen" ||
-		agentServeCfg.ChatAgentTimeout != 120*time.Second {
-		t.Fatalf("unexpected agent defaults: %+v", agentServeCfg)
+
+	// Agent mode works in eval without HTTP curator/reader/judge or session ID,
+	// while still enforcing HTTP embedder validation.
+	agentDefaultEvalEnv := map[string]string{
+		"MEM1_DATABASE_URL":   "postgres://mem1:mem1@127.0.0.1:5432/mem1",
+		"MEM1_CHAT_MODE":      "agent",
+		"MEM1_EMBED_BASE_URL": "https://api.openai.com/v1",
+		"MEM1_EMBED_API_KEY":  "sk-embed-key",
+	}
+	agentDefaultEvalCfg, err := LoadFromLookup(ModeEval, envLookup(agentDefaultEvalEnv))
+	if err != nil {
+		t.Fatalf("MEM1_CHAT_MODE=agent eval defaults failed: %v", err)
+	}
+	if agentDefaultEvalCfg.ChatMode != ChatModeAgent ||
+		agentDefaultEvalCfg.ChatAgentProvider != "antigravity" ||
+		agentDefaultEvalCfg.ChatAgentModel != "gemini-4-hydrogen" ||
+		agentDefaultEvalCfg.ChatAgentTimeout != 120*time.Second {
+		t.Fatalf("unexpected agent defaults: %+v", agentDefaultEvalCfg)
 	}
 
 	agentEvalEnv := map[string]string{
@@ -365,10 +378,14 @@ func TestLoadChatModeConfig(t *testing.T) {
 
 	// Invalid or non-positive MEM1_CHAT_AGENT_TIMEOUT values fail validation.
 	for _, badTimeout := range []string{"soon", "0s", "-5s"} {
-		badEnv := baseValidServeEnv()
-		badEnv["MEM1_CHAT_MODE"] = "agent"
-		badEnv["MEM1_CHAT_AGENT_TIMEOUT"] = badTimeout
-		if _, err := LoadFromLookup(ModeServe, envLookup(badEnv)); err == nil || !strings.Contains(err.Error(), "MEM1_CHAT_AGENT_TIMEOUT") {
+		badEnv := map[string]string{
+			"MEM1_DATABASE_URL":       "postgres://mem1:mem1@127.0.0.1:5432/mem1",
+			"MEM1_CHAT_MODE":          "agent",
+			"MEM1_CHAT_AGENT_TIMEOUT": badTimeout,
+			"MEM1_EMBED_BASE_URL":     "https://api.openai.com/v1",
+			"MEM1_EMBED_API_KEY":      "sk-embed-key",
+		}
+		if _, err := LoadFromLookup(ModeEval, envLookup(badEnv)); err == nil || !strings.Contains(err.Error(), "MEM1_CHAT_AGENT_TIMEOUT") {
 			t.Fatalf("expected MEM1_CHAT_AGENT_TIMEOUT error for %q, got %v", badTimeout, err)
 		}
 	}
