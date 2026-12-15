@@ -687,8 +687,9 @@ func TestPaseoAgentTurnCommandContract(t *testing.T) {
 			t.Fatalf("newPaseoAgentTurnWithRunner: %v", err)
 		}
 		oversized := strings.Repeat("x", MaxPaseoAgentPromptBytes+1)
-		if _, err := turn(context.Background(), oversized); err == nil || !strings.Contains(err.Error(), "argv limit") {
-			t.Fatalf("expected argv limit error, got %v", err)
+		_, err = turn(context.Background(), oversized)
+		if err == nil || !strings.Contains(err.Error(), "argv limit") || !errors.Is(err, ErrPromptTooLarge) {
+			t.Fatalf("expected ErrPromptTooLarge argv limit error, got %v", err)
 		}
 		if called {
 			t.Fatal("expected oversized prompt to be rejected before exec")
@@ -1066,6 +1067,9 @@ func TestAgentCuratorRejectsOversizedInboxItemsWithoutTruncating(t *testing.T) {
 	_, err = cur.CurateBatch(context.Background(), req)
 	if err == nil || !strings.Contains(err.Error(), "argv limit") || !strings.Contains(err.Error(), "without truncating inbox items") {
 		t.Fatalf("expected explicit prompt size error without truncating inbox items, got %v", err)
+	}
+	if !errors.Is(err, ErrPromptTooLarge) || errors.Is(err, ErrPlanValidation) {
+		t.Fatalf("expected ErrPromptTooLarge (and not ErrPlanValidation), got %v", err)
 	}
 	if called {
 		t.Fatal("expected Turn not to be invoked when inbox items exceed argv limit")

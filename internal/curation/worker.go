@@ -117,7 +117,9 @@ func PeriodicJobs() []*river.PeriodicJob {
 // CurateWorkspaceWorker runs serialized per-workspace background curation.
 type CurateWorkspaceWorker struct {
 	river.WorkerDefaults[storage.CurateWorkspaceJobArgs]
-	deps WorkerDeps
+	deps             WorkerDeps
+	commitBatchFn    func(ctx context.Context, snap phaseASnapshot, subItems []storage.InboxItem, plan CuratePlan) error
+	deadLetterItemFn func(ctx context.Context, workspaceID string, inboxID uuid.UUID, reason string) error
 }
 
 // NewCurateWorkspaceWorker constructs a CurateWorkspaceWorker.
@@ -552,6 +554,10 @@ func (w *CurateWorkspaceWorker) processBatch(
 		if errors.As(err, &usageErr) {
 			usage = usageErr.Usage
 		}
+		if errors.Is(err, ErrPromptTooLarge) {
+			logLLMCall("prompt_too_large", usage, 0)
+			return w.handleNonTransientFailure(ctx, job, snap, subItems, queryVec, err, true)
+		}
 		if !errors.Is(err, ErrPlanValidation) {
 			// Transient provider / HTTP / network error.
 			openedNow := w.deps.CuratorBreaker.RecordFailure(err)
@@ -564,7 +570,7 @@ func (w *CurateWorkspaceWorker) processBatch(
 		}
 		// Malformed plan falls through to recursive bisection.
 		logLLMCall("validation_failed", usage, 0)
-		return w.handleValidationFailure(ctx, job, snap, subItems, queryVec, err)
+		return w.handleNonTransientFailure(ctx, job, snap, subItems, queryVec, err, false)
 	}
 
 	w.deps.CuratorBreaker.RecordSuccess()
@@ -583,21 +589,25 @@ func (w *CurateWorkspaceWorker) processBatch(
 	}
 	if err := ValidatePlan(vctx, plan); err != nil {
 		logLLMCall("validation_failed", plan.CurateUsage, len(plan.Mutations))
-		return w.handleValidationFailure(ctx, job, snap, subItems, queryVec, err)
+		return w.handleNonTransientFailure(ctx, job, snap, subItems, queryVec, err, false)
 	}
 	logLLMCall("ok", plan.CurateUsage, len(plan.Mutations))
 
 	// Phase C: Serialized commit inside workspace FOR UPDATE lock.
+	if w.commitBatchFn != nil {
+		return w.commitBatchFn(ctx, snap, subItems, plan)
+	}
 	return w.commitPhaseC(ctx, snap, subItems, plan)
 }
 
-func (w *CurateWorkspaceWorker) handleValidationFailure(
+func (w *CurateWorkspaceWorker) handleNonTransientFailure(
 	ctx context.Context,
 	job *river.Job[storage.CurateWorkspaceJobArgs],
 	snap phaseASnapshot,
 	subItems []storage.InboxItem,
 	queryVec []float32,
-	valErr error,
+	reasonErr error,
+	deadLetterImmediately bool,
 ) error {
 	if len(subItems) > 1 {
 		mid := len(subItems) / 2
@@ -605,11 +615,21 @@ func (w *CurateWorkspaceWorker) handleValidationFailure(
 
 		// Refresh candidate snapshot for right half so valid left-half commits are visible.
 		refreshedSnap := snap
-		if reloaded, err := w.loadPhaseASnapshot(ctx, snap.workspace.WorkspaceID, queryVec); err == nil && len(reloaded.items) > 0 {
-			refreshedSnap = reloaded
+		if w.deps.Store != nil {
+			if reloaded, err := w.loadPhaseASnapshot(ctx, snap.workspace.WorkspaceID, queryVec); err == nil && len(reloaded.items) > 0 {
+				refreshedSnap = reloaded
+			}
 		}
 		rightErr := w.processBatch(ctx, job, refreshedSnap, subItems[mid:], queryVec)
 
+		if leftErr != nil && rightErr != nil {
+			// If left half only returned a terminal cancel for an already dead-lettered
+			// oversized item, preserve a retryable error from the right half.
+			if errors.Is(leftErr, ErrPromptTooLarge) && !errors.Is(rightErr, ErrPromptTooLarge) {
+				return rightErr
+			}
+			return leftErr
+		}
 		if leftErr != nil {
 			return leftErr
 		}
@@ -617,21 +637,33 @@ func (w *CurateWorkspaceWorker) handleValidationFailure(
 	}
 
 	// Isolated single poison-pill item.
-	if job.Attempt >= job.MaxAttempts {
-		item := subItems[0]
-		if err := storage.MarkInboxDeadLetter(ctx, w.deps.Store.CurationPool, snap.workspace.WorkspaceID, item.InboxID, valErr.Error()); err != nil {
-			return fmt.Errorf("dead-letter inbox %s after validation failure (%v): %w", item.InboxID, valErr, err)
+	if deadLetterImmediately || job.Attempt >= job.MaxAttempts {
+		if err := w.deadLetterSingleItem(ctx, snap.workspace.WorkspaceID, subItems[0], job.Attempt, reasonErr); err != nil {
+			return err
 		}
-		w.deps.Logger.Warn("dead-lettered poison-pill inbox item",
-			"workspace_id", snap.workspace.WorkspaceID,
-			"inbox_id", item.InboxID,
-			"attempt", job.Attempt,
-			"err", valErr,
-		)
-		// Ensure subsequent pending items in the same workspace do not stall when River discards this job.
-		_ = w.enqueueFollowupIfPending(ctx, w.deps.Store.CurationPool, snap.workspace.WorkspaceID, false)
+		if deadLetterImmediately {
+			return river.JobCancel(reasonErr)
+		}
 	}
-	return valErr
+	return reasonErr
+}
+
+func (w *CurateWorkspaceWorker) deadLetterSingleItem(ctx context.Context, workspaceID string, item storage.InboxItem, attempt int, reasonErr error) error {
+	if w.deadLetterItemFn != nil {
+		return w.deadLetterItemFn(ctx, workspaceID, item.InboxID, reasonErr.Error())
+	}
+	if err := storage.MarkInboxDeadLetter(ctx, w.deps.Store.CurationPool, workspaceID, item.InboxID, reasonErr.Error()); err != nil {
+		return fmt.Errorf("dead-letter inbox %s after curation failure (%v): %w", item.InboxID, reasonErr, err)
+	}
+	w.deps.Logger.Warn("dead-lettered poison-pill inbox item",
+		"workspace_id", workspaceID,
+		"inbox_id", item.InboxID,
+		"attempt", attempt,
+		"err", reasonErr,
+	)
+	// Ensure subsequent pending items in the same workspace do not stall when River discards or cancels this job.
+	_ = w.enqueueFollowupIfPending(ctx, w.deps.Store.CurationPool, workspaceID, false)
+	return nil
 }
 
 func (w *CurateWorkspaceWorker) runFallbackAndCheckRemaining(ctx context.Context, workspaceID string, items []storage.InboxItem, reason string) error {

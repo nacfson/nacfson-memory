@@ -20,6 +20,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/pkoukk/tiktoken-go"
 	tiktoken_loader "github.com/pkoukk/tiktoken-go-loader"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 
 	"github.com/nacfson/nacfson-memory/internal/graph"
 	"github.com/nacfson/nacfson-memory/internal/search"
@@ -1165,4 +1167,160 @@ func TestLoadCandidatesTxShortBatchUnchanged(t *testing.T) {
 	if len(cands) != 2 || cands[0].MemoryID != lexID || cands[1].MemoryID != recentID {
 		t.Fatalf("unexpected candidate order: %+v", cands)
 	}
+}
+
+func TestCurateWorkspaceWorkerPromptTooLargeBisectsAndDeadLetters(t *testing.T) {
+	ctx := context.Background()
+	snap := phaseASnapshot{
+		workspace: storage.Workspace{
+			WorkspaceID: "ws-ptl",
+			Kind:        storage.KindProject,
+		},
+	}
+	job := &river.Job[storage.CurateWorkspaceJobArgs]{
+		JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 5},
+		Args:   storage.CurateWorkspaceJobArgs{WorkspaceID: "ws-ptl"},
+	}
+
+	t.Run("multi-item oversized batch bisects cleanly without tripping CuratorBreaker", func(t *testing.T) {
+		var turnCalls int
+		cur, err := NewAgentCurator(AgentCuratorConfig{
+			ProviderName: "agent:antigravity",
+			Model:        "gemini-4-hydrogen",
+			Timeout:      30 * time.Second,
+			Turn: func(_ context.Context, _ string) (string, error) {
+				turnCalls++
+				return `{"mutations":[{"inbox_ids":["I1"],"action":"noop","category":"project_technical","target_memory_id":null,"durability":"","topic_key":"","summary_stub":"","body":"","depends_on":[],"rationale":"bisected ok"}]}`, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentCurator: %v", err)
+		}
+
+		breaker := NewBreaker(3, 60*time.Second)
+		var committed [][]uuid.UUID
+		var deadLettered []uuid.UUID
+		w := NewCurateWorkspaceWorker(WorkerDeps{
+			Curator:        cur,
+			CuratorBreaker: breaker,
+		})
+		w.commitBatchFn = func(_ context.Context, _ phaseASnapshot, subItems []storage.InboxItem, _ CuratePlan) error {
+			ids := make([]uuid.UUID, len(subItems))
+			for i, it := range subItems {
+				ids[i] = it.InboxID
+			}
+			committed = append(committed, ids)
+			return nil
+		}
+		w.deadLetterItemFn = func(_ context.Context, _ string, inboxID uuid.UUID, _ string) error {
+			deadLettered = append(deadLettered, inboxID)
+			return nil
+		}
+
+		items := []storage.InboxItem{
+			{InboxID: uuid.New(), AgentID: "a1", Content: strings.Repeat("A", 55*1024), OccurredAt: time.Unix(1, 0).UTC()},
+			{InboxID: uuid.New(), AgentID: "a1", Content: strings.Repeat("B", 55*1024), OccurredAt: time.Unix(2, 0).UTC()},
+		}
+		if err := w.processBatch(ctx, job, snap, items, nil); err != nil {
+			t.Fatalf("expected bisected batch to succeed, got %v", err)
+		}
+		if turnCalls != 2 || len(committed) != 2 || len(deadLettered) != 0 {
+			t.Fatalf("unexpected counts turnCalls=%d committed=%d deadLettered=%d", turnCalls, len(committed), len(deadLettered))
+		}
+		if breaker.IsOpen() || breaker.Status().ConsecutiveFailures != 0 {
+			t.Fatalf("CuratorBreaker should remain clean after bisection, got %+v", breaker.Status())
+		}
+	})
+
+	t.Run("single irreducible oversized item dead-letters immediately via JobCancel without tripping breaker", func(t *testing.T) {
+		var turnCalls int
+		cur, err := NewAgentCurator(AgentCuratorConfig{
+			ProviderName: "agent:antigravity",
+			Model:        "gemini-4-hydrogen",
+			Timeout:      30 * time.Second,
+			Turn: func(_ context.Context, _ string) (string, error) {
+				turnCalls++
+				return `{"mutations":[]}`, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentCurator: %v", err)
+		}
+
+		breaker := NewBreaker(3, 60*time.Second)
+		var deadLettered []uuid.UUID
+		w := NewCurateWorkspaceWorker(WorkerDeps{
+			Curator:        cur,
+			CuratorBreaker: breaker,
+		})
+		w.deadLetterItemFn = func(_ context.Context, _ string, inboxID uuid.UUID, _ string) error {
+			deadLettered = append(deadLettered, inboxID)
+			return nil
+		}
+
+		oversizedID := uuid.New()
+		err = w.processBatch(ctx, job, snap, []storage.InboxItem{
+			{InboxID: oversizedID, AgentID: "a1", Content: strings.Repeat("X", 110*1024), OccurredAt: time.Unix(1, 0).UTC()},
+		}, nil)
+		if !errors.Is(err, ErrPromptTooLarge) {
+			t.Fatalf("expected ErrPromptTooLarge, got %v", err)
+		}
+		var cancelErr *river.JobCancelError
+		if !errors.As(err, &cancelErr) {
+			t.Fatalf("expected *river.JobCancelError for immediate dead-letter cancel, got %T: %v", err, err)
+		}
+		if turnCalls != 0 || len(deadLettered) != 1 || deadLettered[0] != oversizedID {
+			t.Fatalf("expected 0 turnCalls and single deadLetter %s, got turnCalls=%d deadLettered=%v", oversizedID, turnCalls, deadLettered)
+		}
+		if breaker.IsOpen() || breaker.Status().ConsecutiveFailures != 0 {
+			t.Fatalf("CuratorBreaker should not record prompt-size failures, got %+v", breaker.Status())
+		}
+	})
+
+	t.Run("mixed batch with oversized left item and retryable right error dead-letters left and retries right", func(t *testing.T) {
+		var turnCalls int
+		cur, err := NewAgentCurator(AgentCuratorConfig{
+			ProviderName: "agent:antigravity",
+			Model:        "gemini-4-hydrogen",
+			Timeout:      30 * time.Second,
+			Turn: func(_ context.Context, _ string) (string, error) {
+				turnCalls++
+				return "", errors.New("temporary outage")
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAgentCurator: %v", err)
+		}
+
+		breaker := NewBreaker(3, 60*time.Second)
+		var deadLettered []uuid.UUID
+		w := NewCurateWorkspaceWorker(WorkerDeps{
+			Curator:        cur,
+			CuratorBreaker: breaker,
+		})
+		w.deadLetterItemFn = func(_ context.Context, _ string, inboxID uuid.UUID, _ string) error {
+			deadLettered = append(deadLettered, inboxID)
+			return nil
+		}
+
+		leftID := uuid.New()
+		rightID := uuid.New()
+		err = w.processBatch(ctx, job, snap, []storage.InboxItem{
+			{InboxID: leftID, AgentID: "a1", Content: strings.Repeat("L", 110*1024), OccurredAt: time.Unix(1, 0).UTC()},
+			{InboxID: rightID, AgentID: "a1", Content: strings.Repeat("R", 1024), OccurredAt: time.Unix(2, 0).UTC()},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "temporary outage") {
+			t.Fatalf("expected retryable right-half error, got %v", err)
+		}
+		var cancelErr *river.JobCancelError
+		if errors.As(err, &cancelErr) || errors.Is(err, ErrPromptTooLarge) {
+			t.Fatalf("mixed batch with retryable right error must not be cancelled as ErrPromptTooLarge: %v", err)
+		}
+		if turnCalls != 1 || len(deadLettered) != 1 || deadLettered[0] != leftID {
+			t.Fatalf("expected left dead-lettered and right attempted once, turnCalls=%d deadLettered=%v", turnCalls, deadLettered)
+		}
+		if breaker.IsOpen() || breaker.Status().ConsecutiveFailures != 1 {
+			t.Fatalf("expected breaker failure count 1 (only from right transient error), got %+v", breaker.Status())
+		}
+	})
 }
