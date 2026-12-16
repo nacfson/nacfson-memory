@@ -414,18 +414,25 @@ type ingestCall struct {
 }
 
 type fakeServiceOps struct {
-	mu           sync.Mutex
-	workspaces   []string
-	ingests      []ingestCall
-	recallQueries []string
-	ingestFn     func(callIdx int, req service.IngestWriteRequest) error
-	recallFn     func(req retrieval.RecallRequest) (retrieval.RecallResponse, error)
+	mu                sync.Mutex
+	workspaces        []string
+	ingests           []ingestCall
+	recallQueries     []string
+	createWorkspaceFn func(ctx context.Context, callIdx int, wsID string) error
+	ingestFn          func(callIdx int, req service.IngestWriteRequest) error
+	recallFn          func(req retrieval.RecallRequest) (retrieval.RecallResponse, error)
 }
 
-func (f *fakeServiceOps) CreateWorkspace(_ context.Context, wsID string) error {
+func (f *fakeServiceOps) CreateWorkspace(ctx context.Context, wsID string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	idx := len(f.workspaces)
 	f.workspaces = append(f.workspaces, wsID)
+	fn := f.createWorkspaceFn
+	f.mu.Unlock()
+
+	if fn != nil {
+		return fn(ctx, idx, wsID)
+	}
 	return nil
 }
 
@@ -1597,4 +1604,143 @@ func TestEvalDrainTimeout(t *testing.T) {
 	if got := evalDrainTimeout(0, 3*time.Minute); got != 6*time.Minute+30*time.Second {
 		t.Fatalf("default drain timeout for 3m agent = %s, want 6m30s", got)
 	}
+}
+
+func TestRunnerRunCancellationReturnsErrRunIncomplete(t *testing.T) {
+	cfg := config.Config{CuratorModel: "c", EvalReaderModel: "r", EvalJudgeModel: "j", EmbedModel: "e", EmbedSpaceID: "sp"}
+
+	t.Run("cancel during final sample evaluateSample returns ErrRunIncomplete", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		svc := &fakeServiceOps{
+			ingestFn: func(_ int, _ service.IngestWriteRequest) error {
+				cancel()
+				return ctx.Err()
+			},
+		}
+		r := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		r.svcOps = svc
+		r.dbOps = &fakeDBOps{}
+
+		rep, err := r.Run(ctx, RunOptions{
+			Mock:            true,
+			Limit:           1,
+			DrainPollPeriod: time.Millisecond,
+			MaxConsecErrors: 3,
+		})
+		if !errors.Is(err, ErrRunIncomplete) || !rep.Incomplete || !strings.Contains(rep.AbortReason, "interrupted") || rep.Passed {
+			t.Fatalf("expected incomplete interrupted failed report, got rep=%+v err=%v", rep, err)
+		}
+		if code := ExitCodeForEval(rep, err); code != ExitCodeIncomplete {
+			t.Fatalf("ExitCodeForEval = %d, want %d", code, ExitCodeIncomplete)
+		}
+		if len(rep.Results) != 1 {
+			t.Fatalf("expected 1 interrupted sample result preserved, got %d", len(rep.Results))
+		}
+	})
+
+	t.Run("cancel during last unskipped sample with trailing skipped samples returns ErrRunIncomplete", func(t *testing.T) {
+		tmp := t.TempDir()
+		resPath := filepath.Join(tmp, "cancel-resume.jsonl")
+
+		svc1 := &fakeServiceOps{
+			ingestFn: func(_ int, req service.IngestWriteRequest) error {
+				if strings.HasSuffix(req.WorkspaceID, "-0") {
+					return errors.New("transient sample 0")
+				}
+				return nil
+			},
+		}
+		r1 := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		r1.svcOps = svc1
+		r1.dbOps = &fakeDBOps{}
+		if _, err := r1.Run(context.Background(), RunOptions{
+			Mock:            true,
+			ResultsPath:     resPath,
+			DrainPollPeriod: time.Millisecond,
+			MaxConsecErrors: 3,
+		}); err != nil {
+			t.Fatalf("initial run failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		svc2 := &fakeServiceOps{
+			ingestFn: func(_ int, _ service.IngestWriteRequest) error {
+				cancel()
+				return ctx.Err()
+			},
+		}
+		r2 := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		r2.svcOps = svc2
+		r2.dbOps = &fakeDBOps{}
+		rep2, err := r2.Run(ctx, RunOptions{
+			Mock:            true,
+			ResultsPath:     resPath,
+			Resume:          true,
+			DrainPollPeriod: time.Millisecond,
+			MaxConsecErrors: 3,
+		})
+		if !errors.Is(err, ErrRunIncomplete) || !rep2.Incomplete || !strings.Contains(rep2.AbortReason, "interrupted") || rep2.Passed {
+			t.Fatalf("expected ErrRunIncomplete on trailing-skipped resume cancel, got rep=%+v err=%v", rep2, err)
+		}
+		if code := ExitCodeForEval(rep2, err); code != ExitCodeIncomplete {
+			t.Fatalf("ExitCodeForEval = %d, want %d", code, ExitCodeIncomplete)
+		}
+		if len(svc2.workspaces) != 1 || len(rep2.Results) != 4 {
+			t.Fatalf("expected 1 retried workspace and 4 merged results, got ws=%d results=%d", len(svc2.workspaces), len(rep2.Results))
+		}
+	})
+
+	t.Run("cancel during CreateWorkspace preserves prior results and returns ErrRunIncomplete", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		svc := &fakeServiceOps{
+			createWorkspaceFn: func(_ context.Context, callIdx int, _ string) error {
+				if callIdx == 1 {
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			},
+		}
+		r := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		r.svcOps = svc
+		r.dbOps = &fakeDBOps{}
+
+		rep, err := r.Run(ctx, RunOptions{
+			Mock:            true,
+			Limit:           2,
+			DrainPollPeriod: time.Millisecond,
+		})
+		if !errors.Is(err, ErrRunIncomplete) || !rep.Incomplete || !strings.Contains(rep.AbortReason, "interrupted") || rep.Passed {
+			t.Fatalf("expected ErrRunIncomplete on CreateWorkspace cancel, got rep=%+v err=%v", rep, err)
+		}
+		if code := ExitCodeForEval(rep, err); code != ExitCodeIncomplete {
+			t.Fatalf("ExitCodeForEval = %d, want %d", code, ExitCodeIncomplete)
+		}
+		if len(rep.Results) != 1 {
+			t.Fatalf("expected first completed sample result preserved, got %d", len(rep.Results))
+		}
+	})
+
+	t.Run("non-cancellation CreateWorkspace error remains fatal", func(t *testing.T) {
+		svc := &fakeServiceOps{
+			createWorkspaceFn: func(_ context.Context, _ int, _ string) error {
+				return errors.New("db down")
+			},
+		}
+		r := NewRunner(cfg, nil, nil, nil, MockReader{}, MockJudge{}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		r.svcOps = svc
+		r.dbOps = &fakeDBOps{}
+
+		rep, err := r.Run(context.Background(), RunOptions{
+			Mock:            true,
+			Limit:           1,
+			DrainPollPeriod: time.Millisecond,
+		})
+		if err == nil || errors.Is(err, ErrRunIncomplete) {
+			t.Fatalf("expected non-ErrRunIncomplete fatal error, got %v", err)
+		}
+		if code := ExitCodeForEval(rep, err); code != ExitCodeFail {
+			t.Fatalf("ExitCodeForEval = %d, want %d", code, ExitCodeFail)
+		}
+	})
 }

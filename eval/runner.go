@@ -1771,6 +1771,11 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (EvalReport, error) {
 
 		wsID := fmt.Sprintf("eval-%s-%d", runTag, idx)
 		if err := svcOps.CreateWorkspace(ctx, wsID); err != nil {
+			if ctx.Err() != nil {
+				report.Incomplete = true
+				report.AbortReason = fmt.Sprintf("interrupted: %v", ctx.Err())
+				break
+			}
 			return EvalReport{}, fmt.Errorf("create eval workspace %q: %w", wsID, err)
 		}
 
@@ -1791,6 +1796,11 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (EvalReport, error) {
 		} else if res.Error == "" {
 			consecErrors = 0
 		}
+	}
+
+	if !report.Incomplete && ctx.Err() != nil {
+		report.Incomplete = true
+		report.AbortReason = fmt.Sprintf("interrupted: %v", ctx.Err())
 	}
 
 	report.Results = mergeAndDedupeResults(resumedResults, freshResults)
