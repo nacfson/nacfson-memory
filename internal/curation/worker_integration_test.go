@@ -523,3 +523,128 @@ func TestMidFlightConflictSavepointIsolation(t *testing.T) {
 		t.Fatalf("expected manual v2 preserved untouched, got %+v err=%v", gotMem, err)
 	}
 }
+
+func TestLoadCandidatesTxLongAndAdversarialTurnsPG17(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenTestDB(t)
+
+	if err := storage.EnsureWorkspace(ctx, store.CurationPool, "longturnws"); err != nil {
+		t.Fatalf("ensure longturnws: %v", err)
+	}
+	seedTx, err := store.CurationPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	mem, err := storage.CreateMemoryTx(ctx, seedTx, storage.CreateMemoryParams{
+		WorkspaceID:   "longturnws",
+		Durability:    storage.DurabilityDurable,
+		TopicKey:      "finance-assignment",
+		CurationState: storage.CurationUserExplicit,
+		SummaryStub:   "Financial management assignment scope",
+		Body:          "Financial management and decision making assignment reflection notes.",
+		TokenCount:    10,
+	})
+	if err != nil {
+		_ = seedTx.Rollback(ctx)
+		t.Fatalf("seed memory: %v", err)
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		t.Fatalf("commit seed tx: %v", err)
+	}
+
+	var mu sync.Mutex
+	var seenCandidates [][]curation.CandidateView
+	sc := &scriptCurator{
+		fn: func(_ context.Context, req curation.CurateRequest) (curation.CuratePlan, error) {
+			mu.Lock()
+			seenCandidates = append(seenCandidates, append([]curation.CandidateView(nil), req.Candidates...))
+			mu.Unlock()
+			ids := make([]uuid.UUID, len(req.InboxItems))
+			for i, it := range req.InboxItems {
+				ids[i] = it.InboxID
+			}
+			return curation.CuratePlan{
+				CurateUsage: curation.CurateUsage{ProviderName: "mock", ModelName: "script"},
+				Mutations: []curation.CurateMutation{{
+					InboxIDs:  ids,
+					Action:    curation.ActionNoop,
+					Category:  curation.CategoryWorkflowNote,
+					Rationale: "test complete",
+				}},
+			}, nil
+		},
+	}
+
+	worker := curation.NewCurateWorkspaceWorker(curation.WorkerDeps{
+		Store:   store,
+		Curator: sc,
+	})
+
+	longTurn := strings.Repeat("user: Financial Management and Decision Making Assignment reflection notes. ", 8) +
+		"\n" + strings.Repeat("-", 47) + "\n" +
+		strings.Repeat("Corporate valuation, capital budgeting, and financial literacy curriculum details. ", 55)
+	if len(longTurn) <= 4549 {
+		t.Fatalf("expected longTurn > 4549 bytes, got %d", len(longTurn))
+	}
+	longIn, err := store.InsertInboxAndEnqueueTx(ctx, storage.InsertInboxParams{
+		WorkspaceID: "longturnws",
+		Content:     longTurn,
+	})
+	if err != nil {
+		t.Fatalf("insert long turn: %v", err)
+	}
+
+	if err := worker.Work(ctx, &river.Job[storage.CurateWorkspaceJobArgs]{
+		JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 3},
+		Args:   storage.CurateWorkspaceJobArgs{WorkspaceID: "longturnws"},
+	}); err != nil {
+		t.Fatalf("worker failed on >4549-char turn: %v", err)
+	}
+
+	var longStatus string
+	if err := store.CurationPool.QueryRow(ctx, `SELECT status FROM raw_inbox WHERE inbox_id = $1`, longIn.InboxID).Scan(&longStatus); err != nil || longStatus != "curated" {
+		t.Fatalf("expected long turn curated, got %q err=%v", longStatus, err)
+	}
+
+	shortHyphenTurn := "Note:\n" + strings.Repeat("-", 47) + "\nfinance"
+	if len(shortHyphenTurn) > 512 {
+		t.Fatalf("expected short hyphen turn <= 512 bytes, got %d", len(shortHyphenTurn))
+	}
+	hyphenIn, err := store.InsertInboxAndEnqueueTx(ctx, storage.InsertInboxParams{
+		WorkspaceID: "longturnws",
+		Content:     shortHyphenTurn,
+	})
+	if err != nil {
+		t.Fatalf("insert short hyphen turn: %v", err)
+	}
+
+	if err := worker.Work(ctx, &river.Job[storage.CurateWorkspaceJobArgs]{
+		JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 3},
+		Args:   storage.CurateWorkspaceJobArgs{WorkspaceID: "longturnws"},
+	}); err != nil {
+		t.Fatalf("worker failed on short 47-hyphen turn (savepoint isolation): %v", err)
+	}
+
+	var hyphenStatus string
+	if err := store.CurationPool.QueryRow(ctx, `SELECT status FROM raw_inbox WHERE inbox_id = $1`, hyphenIn.InboxID).Scan(&hyphenStatus); err != nil || hyphenStatus != "curated" {
+		t.Fatalf("expected short hyphen turn curated, got %q err=%v", hyphenStatus, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenCandidates) != 2 {
+		t.Fatalf("expected 2 curator calls, got %d", len(seenCandidates))
+	}
+	for i, cands := range seenCandidates {
+		found := false
+		for _, c := range cands {
+			if c.MemoryID == mem.MemoryID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("curator call %d did not receive seeded candidate %s: %+v", i, mem.MemoryID, cands)
+		}
+	}
+}

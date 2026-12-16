@@ -45,6 +45,11 @@ var (
 	ErrPlanValidation = errors.New("curation plan validation failed")
 	// ErrMalformedPlan indicates unparseable or structurally invalid LLM JSON output.
 	ErrMalformedPlan = fmt.Errorf("malformed curator output: %w", ErrPlanValidation)
+	// ErrPromptTooLarge indicates a curation batch's rendered prompt exceeds the
+	// transport's hard request/argv limit even after dropping optional context.
+	// Multi-item batches bisect in CurateWorkspaceWorker, and irreducible single
+	// items dead-letter immediately without tripping CuratorBreaker.
+	ErrPromptTooLarge = errors.New("curator prompt exceeds transport limit")
 
 	topicKeyRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}$`)
 

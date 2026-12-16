@@ -179,12 +179,7 @@ func runServe(ctx context.Context, args []string, envLookup func(string) (string
 		ForceProvisional:  func() bool { return cfg.ForceProvisional },
 		Logger:            logger,
 	})
-	riverClient, err := river.NewClient(riverpgxv5.New(store.CurationPool), &river.Config{
-		Queues:       storage.RiverQueues(),
-		Workers:      workers,
-		PeriodicJobs: curation.PeriodicJobs(),
-		Logger:       logger,
-	})
+	riverClient, err := river.NewClient(riverpgxv5.New(store.CurationPool), serveRiverConfig(cfg, workers, logger))
 	if err != nil {
 		fmt.Fprintf(stderr, "river client init failed: %v\n", err)
 		return 1
@@ -779,16 +774,50 @@ func buildEmbedder(cfg config.Config) (embedding.Embedder, error) {
 	})
 }
 
+func serveRiverConfig(cfg config.Config, workers *river.Workers, logger *slog.Logger) *river.Config {
+	return &river.Config{
+		Queues:       storage.RiverQueues(),
+		Workers:      workers,
+		PeriodicJobs: curation.PeriodicJobs(),
+		JobTimeout:   curation.RiverJobTimeout(cfg.EffectiveCuratorTimeout()),
+		Logger:       logger,
+	}
+}
+
+func buildAgentTurn(cfg config.Config) (curation.AgentTurnFunc, error) {
+	return curation.NewPaseoAgentTurn(curation.PaseoAgentConfig{
+		Provider: cfg.ChatAgentProvider,
+		Model:    cfg.ChatAgentModel,
+		Timeout:  cfg.ChatAgentTimeout,
+	})
+}
+
 func buildCurator(cfg config.Config) (curation.Curator, error) {
 	if cfg.CuratorProvider == config.ProviderMock {
 		return curation.NewMockCurator(), nil
 	}
+	if cfg.ChatMode == config.ChatModeAgent {
+		if cfg.Mode == config.ModeServe {
+			return nil, errors.New("MEM1_CHAT_MODE=agent is only supported in eval mode; serve mode requires MEM1_CHAT_MODE=http")
+		}
+		turnFn, err := buildAgentTurn(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return curation.NewAgentCurator(curation.AgentCuratorConfig{
+			Turn:         turnFn,
+			ProviderName: "agent:" + cfg.ChatAgentProvider,
+			Model:        cfg.ChatAgentModel,
+			Timeout:      cfg.ChatAgentTimeout,
+		})
+	}
 	return curation.NewOpenAICurator(curation.OpenAICuratorConfig{
-		BaseURL:      cfg.CuratorBaseURL,
-		APIKey:       cfg.CuratorAPIKey,
-		Model:        cfg.CuratorModel,
-		ProviderName: cfg.CuratorProvider,
-		Timeout:      cfg.CuratorTimeout,
+		BaseURL:           cfg.CuratorBaseURL,
+		APIKey:            cfg.CuratorAPIKey,
+		Model:             cfg.CuratorModel,
+		ProviderName:      cfg.CuratorProvider,
+		ProviderSessionID: cfg.ProviderSessionID,
+		Timeout:           cfg.CuratorTimeout,
 	})
 }
 

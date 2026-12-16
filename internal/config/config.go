@@ -23,6 +23,13 @@ const (
 	ProviderOpenAICompat = "openai_compat"
 	ProviderMock         = "mock"
 
+	ChatModeHTTP  = "http"
+	ChatModeAgent = "agent"
+
+	DefaultChatAgentProvider = "antigravity"
+	DefaultChatAgentModel    = "gemini-4-hydrogen"
+	DefaultChatAgentTimeout  = 120 * time.Second
+
 	RequiredEmbedDim = 1536
 )
 
@@ -60,9 +67,16 @@ type Config struct {
 	EmbedModel    string
 	EmbedAPIKey   string
 	EmbedSpaceID  string
-	EmbedDim      int
-	EmbedTimeout  time.Duration
-	AllowNonZDR   bool
+	EmbedDim          int
+	EmbedTimeout      time.Duration
+	AllowNonZDR       bool
+	ProviderSessionID string
+
+	// Headless-agent chat mode (opt-in via MEM1_CHAT_MODE=agent)
+	ChatMode          string
+	ChatAgentProvider string
+	ChatAgentModel    string
+	ChatAgentTimeout  time.Duration
 
 	// Evaluation (live mode)
 	EvalReaderBaseURL string
@@ -165,6 +179,11 @@ func LoadFromLookup(mode string, lookup func(string) (string, bool)) (Config, er
 		EmbedDim:              getInt("MEM1_EMBED_DIM", RequiredEmbedDim),
 		EmbedTimeout:          getDur("MEM1_EMBED_TIMEOUT", 2*time.Second),
 		AllowNonZDR:           getBool("MEM1_ALLOW_NON_ZDR", false),
+		ProviderSessionID:     getStr("MEM1_PROVIDER_SESSION_ID", ""),
+		ChatMode:              getStr("MEM1_CHAT_MODE", ChatModeHTTP),
+		ChatAgentProvider:     getStr("MEM1_CHAT_AGENT_PROVIDER", DefaultChatAgentProvider),
+		ChatAgentModel:        getStr("MEM1_CHAT_AGENT_MODEL", DefaultChatAgentModel),
+		ChatAgentTimeout:      getDur("MEM1_CHAT_AGENT_TIMEOUT", DefaultChatAgentTimeout),
 		EvalReaderBaseURL:     getStr("MEM1_EVAL_READER_BASE_URL", ""),
 		EvalReaderModel:       getStr("MEM1_EVAL_READER_MODEL", ""),
 		EvalReaderAPIKey:      getStr("MEM1_EVAL_READER_API_KEY", ""),
@@ -202,10 +221,24 @@ func (c Config) EffectiveCurationMaxConns() int {
 	return c.CurationMaxConns
 }
 
+// EffectiveCuratorTimeout returns the per-turn timeout for the active chat mode.
+func (c Config) EffectiveCuratorTimeout() time.Duration {
+	if c.ChatMode == ChatModeAgent {
+		return c.ChatAgentTimeout
+	}
+	return c.CuratorTimeout
+}
+
 // ValidateEvalLive ensures live evaluation Reader and Judge endpoints are configured
-// and comply with the ZDR endpoint policy.
+// and comply with the ZDR endpoint policy, and validates headless-agent chat
+// configuration when MEM1_CHAT_MODE is agent.
 func (c Config) ValidateEvalLive() error {
 	var errs []error
+	if c.ChatMode == ChatModeAgent {
+		if err := c.validateAgentChat(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if err := validateLiveOpenAI("MEM1_EVAL_READER", c.EvalReaderBaseURL, c.EvalReaderModel, c.EvalReaderAPIKey, c.AllowNonZDR); err != nil {
 		errs = append(errs, err)
 	}
@@ -260,8 +293,14 @@ func (c Config) validateBase() error {
 	if c.CuratorTimeout <= 0 {
 		errs = append(errs, fmt.Errorf("MEM1_CURATOR_TIMEOUT must be > 0 (got %s)", c.CuratorTimeout))
 	}
+	if c.ChatAgentTimeout <= 0 {
+		errs = append(errs, fmt.Errorf("MEM1_CHAT_AGENT_TIMEOUT must be > 0 (got %s)", c.ChatAgentTimeout))
+	}
 	if c.EmbedTimeout <= 0 {
 		errs = append(errs, fmt.Errorf("MEM1_EMBED_TIMEOUT must be > 0 (got %s)", c.EmbedTimeout))
+	}
+	if !isValidChatMode(c.ChatMode) {
+		errs = append(errs, fmt.Errorf("MEM1_CHAT_MODE must be %q or %q (got %q)", ChatModeHTTP, ChatModeAgent, c.ChatMode))
 	}
 	if !isValidProvider(c.CuratorProvider) {
 		errs = append(errs, fmt.Errorf("MEM1_CURATOR_PROVIDER must be %q or %q (got %q)", ProviderOpenAICompat, ProviderMock, c.CuratorProvider))
@@ -312,6 +351,9 @@ func (c Config) validateModeSpecific() error {
 		if err == nil && !isLoopback && c.AgentToken == "" {
 			errs = append(errs, fmt.Errorf("MEM1_AGENT_TOKEN is required when MEM1_HTTP_ADDR (%q) binds non-loopback", c.HTTPAddr))
 		}
+		if c.ChatMode == ChatModeAgent {
+			errs = append(errs, errors.New("MEM1_CHAT_MODE=agent is only supported in eval mode; serve mode requires MEM1_CHAT_MODE=http"))
+		}
 		if err := c.validateCurator(); err != nil {
 			errs = append(errs, err)
 		}
@@ -328,7 +370,21 @@ func (c Config) validateCurator() error {
 	if c.CuratorProvider == ProviderMock {
 		return nil
 	}
+	if c.ChatMode == ChatModeAgent {
+		return c.validateAgentChat()
+	}
 	return validateLiveOpenAI("MEM1_CURATOR", c.CuratorBaseURL, c.CuratorModel, c.CuratorAPIKey, c.AllowNonZDR)
+}
+
+func (c Config) validateAgentChat() error {
+	var errs []error
+	if strings.TrimSpace(c.ChatAgentProvider) == "" {
+		errs = append(errs, errors.New("MEM1_CHAT_AGENT_PROVIDER is required when MEM1_CHAT_MODE is agent"))
+	}
+	if strings.TrimSpace(c.ChatAgentModel) == "" {
+		errs = append(errs, errors.New("MEM1_CHAT_AGENT_MODEL is required when MEM1_CHAT_MODE is agent"))
+	}
+	return errors.Join(errs...)
 }
 
 func (c Config) validateEmbedder() error {
@@ -398,4 +454,8 @@ func isValidMode(mode string) bool {
 
 func isValidProvider(p string) bool {
 	return p == ProviderOpenAICompat || p == ProviderMock
+}
+
+func isValidChatMode(m string) bool {
+	return m == ChatModeHTTP || m == ChatModeAgent
 }

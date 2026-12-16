@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -21,12 +22,29 @@ import (
 )
 
 const (
-	maxClaimItems          = 32
-	maxClaimBytes          = 32768
-	maxCandidateMemories   = 10
-	defaultHistoryRetainN  = 20
-	provisionalReplayLimit = 10
+	maxClaimItems                 = 32
+	maxClaimBytes                 = 32768
+	maxCandidateMemories          = 10
+	maxCandidateLexicalQueryBytes = 512
+	defaultHistoryRetainN         = 20
+	provisionalReplayLimit        = 10
+
+	// MinRiverJobTimeout is the floor for River curation job execution timeouts.
+	MinRiverJobTimeout = 5 * time.Minute
 )
+
+// RiverJobTimeout computes a River JobTimeout with headroom for an initial
+// curator pass, one repair pass, and post-curation DB/embedding work.
+func RiverJobTimeout(curatorTimeout time.Duration) time.Duration {
+	if curatorTimeout < 0 {
+		curatorTimeout = 0
+	}
+	timeout := 2*curatorTimeout + 30*time.Second
+	if timeout < MinRiverJobTimeout {
+		return MinRiverJobTimeout
+	}
+	return timeout
+}
 
 // WorkerDeps groups dependencies shared across River background curation workers.
 type WorkerDeps struct {
@@ -99,7 +117,9 @@ func PeriodicJobs() []*river.PeriodicJob {
 // CurateWorkspaceWorker runs serialized per-workspace background curation.
 type CurateWorkspaceWorker struct {
 	river.WorkerDefaults[storage.CurateWorkspaceJobArgs]
-	deps WorkerDeps
+	deps             WorkerDeps
+	commitBatchFn    func(ctx context.Context, snap phaseASnapshot, subItems []storage.InboxItem, plan CuratePlan) error
+	deadLetterItemFn func(ctx context.Context, workspaceID string, inboxID uuid.UUID, reason string) error
 }
 
 // NewCurateWorkspaceWorker constructs a CurateWorkspaceWorker.
@@ -268,23 +288,33 @@ func (w *CurateWorkspaceWorker) loadCandidatesTx(ctx context.Context, tx pgx.Tx,
 		}
 	}
 
-	var qBuilder strings.Builder
-	for i, it := range items {
-		if i > 0 {
-			qBuilder.WriteByte(' ')
-		}
-		qBuilder.WriteString(it.Content)
-		if qBuilder.Len() >= 512 {
-			break
-		}
+	lexQuery := buildCandidateLexicalQuery(items, maxCandidateLexicalQueryBytes)
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin lexical candidate savepoint: %w", err)
 	}
-	lhits, err := w.deps.Lexical.Search(ctx, tx, search.SearchParams{
+	lhits, lexErr := w.deps.Lexical.Search(ctx, sp, search.SearchParams{
 		WorkspaceID:    wsID,
 		InheritGeneral: storage.InheritNone,
-		Query:          qBuilder.String(),
+		Query:          lexQuery,
 		Limit:          maxCandidateMemories,
 	})
-	if err == nil {
+	if lexErr != nil {
+		rbErr := sp.Rollback(ctx)
+		if ctx.Err() != nil {
+			return nil, nil, lexErr
+		}
+		if rbErr != nil {
+			return nil, nil, fmt.Errorf("rollback lexical candidate savepoint after %v: %w", lexErr, rbErr)
+		}
+		w.deps.Logger.Warn("lexical candidate search failed; continuing without lexical candidates",
+			"workspace_id", wsID,
+			"err", lexErr,
+		)
+	} else {
+		if err := sp.Commit(ctx); err != nil {
+			return nil, nil, fmt.Errorf("release lexical candidate savepoint: %w", err)
+		}
 		for _, h := range lhits {
 			addMem(h.Memory)
 		}
@@ -359,6 +389,102 @@ func (w *CurateWorkspaceWorker) loadCandidatesTx(ctx context.Context, tx pgx.Tx,
 	return candidates, byID, nil
 }
 
+// buildCandidateLexicalQuery builds the lexical candidate-lookup query for a claimed
+// inbox batch without exceeding maxBytes. Batches whose space-joined content fits
+// within maxBytes are returned byte-for-byte identically to a plain space join.
+// Longer turns are clamped at a UTF-8 and word boundary so neither the builder nor
+// PostgreSQL full-text search receives an unbounded turn.
+func buildCandidateLexicalQuery(items []storage.InboxItem, maxBytes int) string {
+	if maxBytes <= 0 || len(items) == 0 {
+		return ""
+	}
+
+	var qBuilder strings.Builder
+	for i, it := range items {
+		rem := maxBytes - qBuilder.Len()
+		if rem <= 0 {
+			break
+		}
+
+		needSep := i > 0
+		avail := rem
+		if needSep {
+			avail--
+		}
+		if avail < 0 {
+			break
+		}
+
+		if len(it.Content) <= avail {
+			if needSep {
+				qBuilder.WriteByte(' ')
+			}
+			qBuilder.WriteString(it.Content)
+			if qBuilder.Len() >= maxBytes {
+				break
+			}
+			continue
+		}
+
+		// Turn exceeds remaining budget: clamp at a UTF-8 + word boundary.
+		// Allow a UTF-8-safe hard cut only when the builder is still empty so a
+		// single unbroken token > maxBytes still produces a bounded query.
+		piece := clampQueryWordBoundary(it.Content, avail, qBuilder.Len() == 0)
+		if piece != "" {
+			if needSep {
+				qBuilder.WriteByte(' ')
+			}
+			qBuilder.WriteString(piece)
+		}
+		break
+	}
+
+	// Defence in depth: guarantee the final query never exceeds maxBytes.
+	return clampQueryWordBoundary(qBuilder.String(), maxBytes, true)
+}
+
+// clampQueryWordBoundary returns a prefix of s of at most maxBytes bytes, ending on
+// a valid UTF-8 boundary and avoiding splitting a word mid-token. When no whitespace
+// boundary exists within maxBytes, it returns the UTF-8-safe prefix if allowHardCut
+// is true, or "" otherwise.
+func clampQueryWordBoundary(s string, maxBytes int, allowHardCut bool) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	if cut == 0 {
+		return ""
+	}
+
+	nextRune, _ := utf8.DecodeRuneInString(s[cut:])
+	if unicode.IsSpace(nextRune) {
+		return strings.TrimRightFunc(s[:cut], unicode.IsSpace)
+	}
+
+	if idx := strings.LastIndexFunc(s[:cut], unicode.IsSpace); idx >= 0 {
+		trimmed := strings.TrimRightFunc(s[:idx], unicode.IsSpace)
+		if trimmed != "" {
+			return trimmed
+		}
+		if allowHardCut {
+			return strings.TrimSpace(s[:cut])
+		}
+		return ""
+	}
+
+	if allowHardCut {
+		return s[:cut]
+	}
+	return ""
+}
+
 func loadActiveWorkspaceEdgesTx(ctx context.Context, db storage.DBTX, wsID string) (map[uuid.UUID][]uuid.UUID, error) {
 	rows, err := db.Query(ctx, `
 		SELECT from_memory_id, to_memory_id
@@ -428,6 +554,10 @@ func (w *CurateWorkspaceWorker) processBatch(
 		if errors.As(err, &usageErr) {
 			usage = usageErr.Usage
 		}
+		if errors.Is(err, ErrPromptTooLarge) {
+			logLLMCall("prompt_too_large", usage, 0)
+			return w.handleNonTransientFailure(ctx, job, snap, subItems, queryVec, err, true)
+		}
 		if !errors.Is(err, ErrPlanValidation) {
 			// Transient provider / HTTP / network error.
 			openedNow := w.deps.CuratorBreaker.RecordFailure(err)
@@ -440,7 +570,7 @@ func (w *CurateWorkspaceWorker) processBatch(
 		}
 		// Malformed plan falls through to recursive bisection.
 		logLLMCall("validation_failed", usage, 0)
-		return w.handleValidationFailure(ctx, job, snap, subItems, queryVec, err)
+		return w.handleNonTransientFailure(ctx, job, snap, subItems, queryVec, err, false)
 	}
 
 	w.deps.CuratorBreaker.RecordSuccess()
@@ -459,21 +589,25 @@ func (w *CurateWorkspaceWorker) processBatch(
 	}
 	if err := ValidatePlan(vctx, plan); err != nil {
 		logLLMCall("validation_failed", plan.CurateUsage, len(plan.Mutations))
-		return w.handleValidationFailure(ctx, job, snap, subItems, queryVec, err)
+		return w.handleNonTransientFailure(ctx, job, snap, subItems, queryVec, err, false)
 	}
 	logLLMCall("ok", plan.CurateUsage, len(plan.Mutations))
 
 	// Phase C: Serialized commit inside workspace FOR UPDATE lock.
+	if w.commitBatchFn != nil {
+		return w.commitBatchFn(ctx, snap, subItems, plan)
+	}
 	return w.commitPhaseC(ctx, snap, subItems, plan)
 }
 
-func (w *CurateWorkspaceWorker) handleValidationFailure(
+func (w *CurateWorkspaceWorker) handleNonTransientFailure(
 	ctx context.Context,
 	job *river.Job[storage.CurateWorkspaceJobArgs],
 	snap phaseASnapshot,
 	subItems []storage.InboxItem,
 	queryVec []float32,
-	valErr error,
+	reasonErr error,
+	deadLetterImmediately bool,
 ) error {
 	if len(subItems) > 1 {
 		mid := len(subItems) / 2
@@ -481,11 +615,21 @@ func (w *CurateWorkspaceWorker) handleValidationFailure(
 
 		// Refresh candidate snapshot for right half so valid left-half commits are visible.
 		refreshedSnap := snap
-		if reloaded, err := w.loadPhaseASnapshot(ctx, snap.workspace.WorkspaceID, queryVec); err == nil && len(reloaded.items) > 0 {
-			refreshedSnap = reloaded
+		if w.deps.Store != nil {
+			if reloaded, err := w.loadPhaseASnapshot(ctx, snap.workspace.WorkspaceID, queryVec); err == nil && len(reloaded.items) > 0 {
+				refreshedSnap = reloaded
+			}
 		}
 		rightErr := w.processBatch(ctx, job, refreshedSnap, subItems[mid:], queryVec)
 
+		if leftErr != nil && rightErr != nil {
+			// If left half only returned a terminal cancel for an already dead-lettered
+			// oversized item, preserve a retryable error from the right half.
+			if errors.Is(leftErr, ErrPromptTooLarge) && !errors.Is(rightErr, ErrPromptTooLarge) {
+				return rightErr
+			}
+			return leftErr
+		}
 		if leftErr != nil {
 			return leftErr
 		}
@@ -493,21 +637,33 @@ func (w *CurateWorkspaceWorker) handleValidationFailure(
 	}
 
 	// Isolated single poison-pill item.
-	if job.Attempt >= job.MaxAttempts {
-		item := subItems[0]
-		if err := storage.MarkInboxDeadLetter(ctx, w.deps.Store.CurationPool, snap.workspace.WorkspaceID, item.InboxID, valErr.Error()); err != nil {
-			return fmt.Errorf("dead-letter inbox %s after validation failure (%v): %w", item.InboxID, valErr, err)
+	if deadLetterImmediately || job.Attempt >= job.MaxAttempts {
+		if err := w.deadLetterSingleItem(ctx, snap.workspace.WorkspaceID, subItems[0], job.Attempt, reasonErr); err != nil {
+			return err
 		}
-		w.deps.Logger.Warn("dead-lettered poison-pill inbox item",
-			"workspace_id", snap.workspace.WorkspaceID,
-			"inbox_id", item.InboxID,
-			"attempt", job.Attempt,
-			"err", valErr,
-		)
-		// Ensure subsequent pending items in the same workspace do not stall when River discards this job.
-		_ = w.enqueueFollowupIfPending(ctx, w.deps.Store.CurationPool, snap.workspace.WorkspaceID, false)
+		if deadLetterImmediately {
+			return river.JobCancel(reasonErr)
+		}
 	}
-	return valErr
+	return reasonErr
+}
+
+func (w *CurateWorkspaceWorker) deadLetterSingleItem(ctx context.Context, workspaceID string, item storage.InboxItem, attempt int, reasonErr error) error {
+	if w.deadLetterItemFn != nil {
+		return w.deadLetterItemFn(ctx, workspaceID, item.InboxID, reasonErr.Error())
+	}
+	if err := storage.MarkInboxDeadLetter(ctx, w.deps.Store.CurationPool, workspaceID, item.InboxID, reasonErr.Error()); err != nil {
+		return fmt.Errorf("dead-letter inbox %s after curation failure (%v): %w", item.InboxID, reasonErr, err)
+	}
+	w.deps.Logger.Warn("dead-lettered poison-pill inbox item",
+		"workspace_id", workspaceID,
+		"inbox_id", item.InboxID,
+		"attempt", attempt,
+		"err", reasonErr,
+	)
+	// Ensure subsequent pending items in the same workspace do not stall when River discards or cancels this job.
+	_ = w.enqueueFollowupIfPending(ctx, w.deps.Store.CurationPool, workspaceID, false)
+	return nil
 }
 
 func (w *CurateWorkspaceWorker) runFallbackAndCheckRemaining(ctx context.Context, workspaceID string, items []storage.InboxItem, reason string) error {
