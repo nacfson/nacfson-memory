@@ -230,15 +230,13 @@ func (c Config) EffectiveCuratorTimeout() time.Duration {
 }
 
 // ValidateEvalLive ensures live evaluation Reader and Judge endpoints are configured
-// and comply with the ZDR endpoint policy, and validates headless-agent chat
-// configuration when MEM1_CHAT_MODE is agent.
+// and comply with the ZDR endpoint policy, or validates headless-agent chat
+// configuration when MEM1_CHAT_MODE is agent (since runEval uses agent-backed Reader and Judge).
 func (c Config) ValidateEvalLive() error {
-	var errs []error
 	if c.ChatMode == ChatModeAgent {
-		if err := c.validateAgentChat(); err != nil {
-			errs = append(errs, err)
-		}
+		return c.validateAgentChat()
 	}
+	var errs []error
 	if err := validateLiveOpenAI("MEM1_EVAL_READER", c.EvalReaderBaseURL, c.EvalReaderModel, c.EvalReaderAPIKey, c.AllowNonZDR); err != nil {
 		errs = append(errs, err)
 	}
